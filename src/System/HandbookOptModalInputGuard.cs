@@ -245,6 +245,57 @@ namespace HandbookOpt
             return false;
         }
 
+        internal static bool IsMouseOverAnyDialogSurface(double x, double y)
+        {
+            try
+            {
+                var opened = HandbookOptMod.Capi?.Gui?.OpenedGuis;
+                if (opened == null) return true;
+                // Treat every open dialog surface as GUI-owned, regardless of which
+                // dialog is in front. World interaction is enabled only in uncovered
+                // space; the modal guard continues to route GUI clicks normally.
+                // If an open modal has no inspectable bounds, fail closed and do not
+                // allow a world click to pass through an unknown GUI surface.
+                var snapshot = new List<GuiDialog>(opened);
+                foreach (GuiDialog dialog in snapshot)
+                {
+                    if (dialog == null || !dialog.IsOpened() || dialog.DialogType != EnumDialogType.Dialog) continue;
+                    if (dialog is CraftPickerDialog)
+                    {
+                        if (dialog.SingleComposer == null || IsPickerSurfaceAt(x, y)) return true;
+                        continue;
+                    }
+
+                    bool hasInspectableBounds = false;
+                    GuiComposer single = dialog.SingleComposer;
+                    if (single?.Bounds != null)
+                    {
+                        hasInspectableBounds = true;
+                        if (single.Bounds.PointInside(x, y)) return true;
+                    }
+
+                    var composers = dialog.Composers;
+                    if (composers != null)
+                    {
+                        foreach (GuiComposer composer in composers.Values)
+                        {
+                            if (composer?.Bounds == null) continue;
+                            hasInspectableBounds = true;
+                            if (composer.Bounds.PointInside(x, y)) return true;
+                        }
+                    }
+
+                    if (!hasInspectableBounds) return true;
+                }
+            }
+            catch
+            {
+                // Never let an unknown/throwing GUI geometry test turn into click-through.
+                return true;
+            }
+            return false;
+        }
+
         static bool ShouldBlock(GuiDialog target, double x, double y)
         {
             return IsCoveredByFrontDialog(target, x, y);

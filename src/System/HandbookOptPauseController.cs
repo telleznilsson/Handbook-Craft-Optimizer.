@@ -7,9 +7,9 @@ using Vintagestory.GameContent;
 namespace HandbookOpt
 {
     /// <summary>
-    /// Pausa nativa opcional (solo singleplayer) compartida entre el selector de recetas del
-    /// mod y el Handbook vanilla. El estado "pausado" es único: si se activa en cualquiera de
-    /// las dos ventanas, la otra lo refleja; si se desactiva en una, se desactiva en la otra.
+    /// Pausa nativa opcional (solo singleplayer). Con PauseSync activo, el selector de recetas
+    /// y el Handbook vanilla comparten el estado; con PauseSync desactivado, solo el selector
+    /// controla su propia pausa y este controlador no inspecciona ni modifica el Handbook.
     /// Solo se reanuda el juego si fue este controlador quien lo pausó, y en multijugador
     /// nunca se llama a PauseGame.
     /// </summary>
@@ -38,6 +38,9 @@ namespace HandbookOpt
         static bool VanillaHandbook(out GuiDialogHandbook handbook)
         {
             handbook = null;
+            // PauseSync=false means this controller must not inspect or synchronize the
+            // vanilla Handbook at all; the recipe picker's own pause remains independent.
+            if (!HandbookOptMod.Config.PauseSync) return false;
             try
             {
                 var opened = capi?.Gui?.OpenedGuis;
@@ -83,10 +86,12 @@ namespace HandbookOpt
 
             capi = api;
             enabled = value;
-            // The vanilla Handbook toggle also stores the inverse preference under this key.
-            // Keep it aligned when the selector is the control the player used, otherwise a
-            // later Handbook page rebuild could restore the previous visual state.
-            try { capi.Settings.Bool["noHandbookPause"] = !value; } catch { }
+            // Only synchronize the vanilla Handbook preference when PauseSync is enabled.
+            // With it disabled, the selector's pause control acts independently.
+            if (HandbookOptMod.Config.PauseSync)
+            {
+                try { capi.Settings.Bool["noHandbookPause"] = !value; } catch { }
+            }
 
             if (!value && !pausedByController && SafePaused() && VanillaHandbook(out _))
             {
@@ -107,7 +112,7 @@ namespace HandbookOpt
         /// </summary>
         public static void VanillaPauseToggled(ICoreClientAPI api, bool value)
         {
-            if (!CanPause(api)) return;
+            if (!HandbookOptMod.Config.PauseSync || !CanPause(api)) return;
             capi = api;
             enabled = value;
             // The most recent pause action came directly from the vanilla UI. Ownership is no
@@ -121,7 +126,7 @@ namespace HandbookOpt
         /// <summary>Llamado tras abrirse/cerrarse el Handbook vanilla (parches Harmony).</summary>
         public static void VanillaHandbookChanged(ICoreClientAPI api, bool opened, GuiDialog instance = null)
         {
-            if (!CanPause(api)) return;
+            if (!HandbookOptMod.Config.PauseSync || !CanPause(api)) return;
             capi = api;
             // Al cerrarse, ignorar esa instancia aunque IsOpened() aún no haya cambiado.
             ignoredHandbook = opened ? null : instance;
@@ -159,7 +164,7 @@ namespace HandbookOpt
         /// <summary>Sondeo ligero (cada 200 ms) para detectar el interruptor del Handbook vanilla.</summary>
         public static void Poll(ICoreClientAPI api)
         {
-            if (!CanPause(api)) return;
+            if (!HandbookOptMod.Config.PauseSync || !CanPause(api)) return;
             capi = api;
 
             bool vanillaOpen = VanillaHandbook(out _);
@@ -282,6 +287,7 @@ namespace HandbookOpt
         /// </summary>
         static void SyncVanillaSwitch()
         {
+            if (!HandbookOptMod.Config.PauseSync) return;
             try
             {
                 if (!VanillaHandbook(out GuiDialogHandbook handbook)) return;

@@ -33,9 +33,13 @@ namespace HandbookOpt
         public static Harmony GridHarmony;
         public static bool GridPatchInstalled;
         const string RecipeVariantChannelName = "handbookopt-recipevariants";
-        public const int RecipeVariantProtocolVersion = 6;
+        public const int RecipeVariantProtocolVersion = 7;
         static long clientPendingSelectionTickListener;
         static long serverPendingSelectionTickListener;
+        static long pickerWorldInteractionTickListener;
+        static bool pickerWorldInteractionLeaseActive;
+        static bool pickerWorldInteractionOriginalValue;
+        static bool pickerWorldInteractionLastWrittenValue;
         static int packetVersionMismatchLogged;
         static IClientNetworkChannel recipeVariantClientChannel;
         static IServerNetworkChannel recipeVariantServerChannel;
@@ -93,6 +97,7 @@ namespace HandbookOpt
         {
             CoreApi = api;
             Capi = api;
+            HandbookOptConfigManager.LoadClient(api);
             // Runtime indexes are kept in memory; no persistent disk-cache code is included.
             // Retain the established world-entry indexing behavior.
             try
@@ -121,6 +126,25 @@ namespace HandbookOpt
                 api.Logger.Error("[HandbookOpt] Fallo al aplicar parches de cliente: {0}", e);
             }
 
+            // Creative inventory optimizations are isolated from the survival recipe picker.
+            // Search keeps the native filter as fallback; large-grid virtualization is guarded
+            // by inventory size and foreign Harmony patches. The mod-tab paging comes from BASE2.
+            if (HandbookOptConfigManager.Client.CreativeSearchOptimization)
+            {
+                try { CreativeInventorySearchOptimization.Install(api, HarmonyInst); }
+                catch (Exception e) { api.Logger.Warning("[HandbookOpt][CreativeSearch] Se conserva la búsqueda creativa vanilla: {0}", e.GetBaseException().Message); }
+            }
+            if (HandbookOptConfigManager.Client.CreativeNavigationOptimization)
+            {
+                try { CreativeInventoryNavigationOptimization.Install(api, HarmonyInst); }
+                catch (Exception e) { api.Logger.Warning("[HandbookOpt][CreativeNavigation] Se conserva la navegación creativa vanilla: {0}", e.GetBaseException().Message); }
+            }
+            if (HandbookOptConfigManager.Client.CreativeModTabPagination)
+            {
+                try { CreativeModTabsPagination.Install(api, HarmonyInst); }
+                catch (Exception e) { api.Logger.Warning("[HandbookOpt][CreativeTabs] Se conserva la lista de mods vanilla: {0}", e.GetBaseException().Message); }
+            }
+
             // Install the three pause-sync postfixes explicitly. They must not depend on
             // PatchAll discovering a protected, lowercase vanilla callback, and must still
             // be installed if an unrelated patch in the assembly fails during PatchAll.
@@ -131,8 +155,11 @@ namespace HandbookOpt
             // puntero está sobre el panel visible (incluido el desplegable de mods).
             // Se instala por separado porque las ventanas de otros mods pueden sobrescribir
             // los métodos virtuales de GuiDialog.
-            try { HandbookOptModalInputGuard.Install(api, HarmonyInst); }
-            catch (Exception e) { api.Logger.Warning("[HandbookOpt][ModalInputGuard] No se pudo instalar el bloqueo de clics de fondo: {0}", e); }
+            if (HandbookOptConfigManager.Client.ModalInputGuard)
+            {
+                try { HandbookOptModalInputGuard.Install(api, HarmonyInst); }
+                catch (Exception e) { api.Logger.Warning("[HandbookOpt][ModalInputGuard] No se pudo instalar el bloqueo de clics de fondo: {0}", e); }
+            }
 
             EnsureGridPatch(api);
             try
@@ -148,6 +175,18 @@ namespace HandbookOpt
 
             Picker = new CraftPickerDialog(api);
             api.Gui.RegisterDialog(Picker);
+            if (HandbookOptConfigManager.Client.ModalInputGuard)
+            {
+                try
+                {
+                    pickerWorldInteractionTickListener = api.Event.RegisterGameTickListener(UpdatePickerWorldInteraction, 20);
+                }
+                catch (Exception e)
+                {
+                    pickerWorldInteractionTickListener = 0;
+                    api.Logger.Warning("[HandbookOpt][WorldMouse] No se pudo registrar el control de interacción con el mundo: {0}", e.Message);
+                }
+            }
 
             // Captura global del arrastre solo para la barra de título del selector;
             // se limita al botón izquierdo durante un arrastre real.
@@ -211,15 +250,17 @@ namespace HandbookOpt
                 {
                     MethodBase target = CraftingGridPatch.TargetMethod();
                     MethodInfo prefix = AccessTools.Method(typeof(CraftingGridPatch), nameof(CraftingGridPatch.Prefix));
-                    if (target == null || prefix == null)
+                    MethodInfo postfix = AccessTools.Method(typeof(CraftingGridPatch), nameof(CraftingGridPatch.Postfix));
+                    if (target == null || prefix == null || postfix == null)
                     {
-                        api?.Logger.Warning("[HandbookOpt] No se encontró InventoryCraftingGrid.FindMatchingRecipe; se conserva la búsqueda nativa.");
+                        api?.Logger.Warning("[HandbookOpt] No se encontró InventoryCraftingGrid.FindMatchingRecipe o sus observadores; se conserva la búsqueda nativa.");
                         return;
                     }
 
                     if (GridHarmony == null) GridHarmony = new Harmony(GridHarmonyId);
                     var prefixHarmony = new HarmonyMethod(prefix) { priority = Priority.First };
-                    GridHarmony.Patch(target, prefix: prefixHarmony);
+                    var postfixHarmony = new HarmonyMethod(postfix) { priority = Priority.Last };
+                    GridHarmony.Patch(target, prefix: prefixHarmony, postfix: postfixHarmony);
                     GridPatchInstalled = true;
                 }
                 catch (Exception e)
@@ -232,6 +273,10 @@ namespace HandbookOpt
 
         private void OnLevelFinalize()
         {
+            // The client reads the server-synchronized owner of crafting-grid recipe selection.
+            string gridPickerOwner = GridRecipePickerOwnership.GetOwner(Capi);
+            Capi?.Logger?.Notification("[HandbookOpt][GridPicker] Propietario de selección de cuadrícula: {0}.", gridPickerOwner);
+
             // Begin indexing immediately at LevelFinalize, in fixed batches of up to 700 recipes per client tick.
             try
             {
@@ -266,6 +311,11 @@ namespace HandbookOpt
 
         private void OnServerLevelFinalize()
         {
+            // The server is the sole writer of the shared owner key. The game copies
+            // World.Config to clients as they join, so both mods make the same decision.
+            GridRecipePickerOwnership.EnsureServerValue(ServerApi);
+            string gridPickerOwner = GridRecipePickerOwnership.GetOwner(ServerApi);
+            ServerApi?.Logger?.Notification("[HandbookOpt][GridPicker] Propietario de selección de cuadrícula: {0}.", gridPickerOwner);
             BeginServerIndexBuild(ServerApi);
         }
 
@@ -273,9 +323,11 @@ namespace HandbookOpt
         {
             try
             {
+                if (!GridRecipePickerOwnership.IsHandbookOptOwner(ServerApi)) return;
                 if (fromPlayer == null || packet == null ||
                     (string.IsNullOrWhiteSpace(packet.RecipeAssetKey) && string.IsNullOrWhiteSpace(packet.RecipeKey)
-                     && string.IsNullOrWhiteSpace(packet.FallbackRecipeKey))) return;
+                     && string.IsNullOrWhiteSpace(packet.FallbackRecipeKey)
+                     && string.IsNullOrWhiteSpace(packet.ResolvedRecipeKey))) return;
                 // Reject peers with another packet/selection protocol. Log this only once.
                 if (packet.ProtocolVersion != RecipeVariantProtocolVersion)
                 {
@@ -285,7 +337,8 @@ namespace HandbookOpt
                     }
                     return;
                 }
-                CraftingGridPatch.ApplyServerRecipeSelection(fromPlayer, packet.RecipeAssetKey, packet.RecipeKey, packet.FallbackRecipeKey, queueOnFailure: true);
+                CraftingGridPatch.ApplyServerRecipeSelection(fromPlayer, packet.RecipeAssetKey, packet.RecipeKey,
+                    packet.FallbackRecipeKey, packet.ResolvedRecipeKey, queueOnFailure: true);
             }
             catch (Exception e)
             {
@@ -295,21 +348,26 @@ namespace HandbookOpt
         }
 
         public static bool RecipeVariantClientChannelAvailable => recipeVariantClientChannel != null;
+        public static HandbookOptConfig Config => HandbookOptConfigManager.Client;
 
         public static void SendRecipeVariantSelection(GridRecipe recipe)
         {
             try
             {
-                if (recipeVariantClientChannel == null || recipe == null) return;
+                if (!GridRecipePickerOwnership.IsHandbookOptOwner(Capi)
+                    || recipeVariantClientChannel == null || recipe == null) return;
                 string assetKey = recipe.Name?.ToString() ?? string.Empty;
                 string key = CraftingGridPatch.RecipeIdentity(recipe);
                 string fallbackKey = CraftingGridPatch.RecipeFallbackIdentity(recipe);
-                if (string.IsNullOrWhiteSpace(assetKey) && string.IsNullOrWhiteSpace(key) && string.IsNullOrWhiteSpace(fallbackKey)) return;
+                string resolvedKey = CraftingGridPatch.ResolvedRecipeIdentity(recipe);
+                if (string.IsNullOrWhiteSpace(assetKey) && string.IsNullOrWhiteSpace(key)
+                    && string.IsNullOrWhiteSpace(fallbackKey) && string.IsNullOrWhiteSpace(resolvedKey)) return;
                 recipeVariantClientChannel.SendPacket(new RecipeVariantSelectionPacket
                 {
                     RecipeAssetKey = assetKey,
                     RecipeKey = key,
                     FallbackRecipeKey = fallbackKey,
+                    ResolvedRecipeKey = resolvedKey,
                     ProtocolVersion = RecipeVariantProtocolVersion
                 });
             }
@@ -401,6 +459,13 @@ namespace HandbookOpt
         // failure cannot silently disable this user-facing behavior.
         static void InstallPauseSyncPatches(ICoreClientAPI api)
         {
+            // When disabled, leave all three vanilla Handbook pause hooks untouched.
+            if (!HandbookOptMod.Config.PauseSync)
+            {
+                api.Logger.Notification("[HandbookOpt][PauseSync] Disabled/Desactivado: no se instalaron los hooks del Handbook vanilla; la pausa del selector permanece independiente.");
+                return;
+            }
+
             if (HarmonyInst == null) throw new InvalidOperationException("Harmony del cliente no está inicializado.");
 
             InstallPausePostfix(nameof(GuiDialogHandbook.OnGuiOpened), Type.EmptyTypes, typeof(HandbookPauseOpenedPatch));
@@ -419,9 +484,67 @@ namespace HandbookOpt
             HarmonyInst.Patch(original, postfix: new HarmonyMethod(postfix));
         }
 
+        static void UpdatePickerWorldInteraction(float dt)
+        {
+            ICoreClientAPI api = Capi;
+            if (api?.Input == null || Picker == null || !Picker.IsOpened())
+            {
+                RestorePickerWorldInteraction();
+                return;
+            }
+
+            try
+            {
+                if (!pickerWorldInteractionLeaseActive)
+                {
+                    pickerWorldInteractionOriginalValue = api.Input.MouseWorldInteractAnyway;
+                    pickerWorldInteractionLastWrittenValue = pickerWorldInteractionOriginalValue;
+                    pickerWorldInteractionLeaseActive = true;
+                }
+                else if (api.Input.MouseWorldInteractAnyway != pickerWorldInteractionLastWrittenValue)
+                {
+                    // Another mod changed the shared input flag while our panel was open.
+                    // Adopt that value as the new restore baseline instead of overwriting it
+                    // permanently when the recipe panel closes.
+                    pickerWorldInteractionOriginalValue = api.Input.MouseWorldInteractAnyway;
+                }
+
+                bool overGuiSurface = HandbookOptDialogDragCapture.IsDraggingPicker
+                    || HandbookOptModalInputGuard.IsMouseOverAnyDialogSurface(api.Input.MouseX, api.Input.MouseY);
+                // Let clicks reach the world only in uncovered world space. GUI surfaces
+                // remain protected so inventory slots/buttons never click through.
+                bool desiredWorldInteraction = !overGuiSurface;
+                if (api.Input.MouseWorldInteractAnyway != desiredWorldInteraction)
+                    api.Input.MouseWorldInteractAnyway = desiredWorldInteraction;
+                pickerWorldInteractionLastWrittenValue = desiredWorldInteraction;
+            }
+            catch (Exception e)
+            {
+                try { api.Logger.Debug("[HandbookOpt][WorldMouse] No se pudo actualizar la interacción mundial: {0}", e.Message); } catch { }
+                RestorePickerWorldInteraction();
+            }
+        }
+
+        static void RestorePickerWorldInteraction()
+        {
+            if (!pickerWorldInteractionLeaseActive) return;
+            try
+            {
+                if (Capi?.Input != null
+                    && Capi.Input.MouseWorldInteractAnyway == pickerWorldInteractionLastWrittenValue)
+                    Capi.Input.MouseWorldInteractAnyway = pickerWorldInteractionOriginalValue;
+            }
+            catch { }
+            pickerWorldInteractionLeaseActive = false;
+        }
+
         private void OnLeaveWorld()
         {
+            RestorePickerWorldInteraction();
             CraftingGridPatch.ClearPendingClientSelection();
+            CreativeInventorySearchOptimization.Reset();
+            CreativeInventoryNavigationOptimization.Reset();
+            CreativeModTabsPagination.Reset();
             VanillaHandbookSearchIndex.Reset();
             HandbookOptDialogDragCapture.Cancel();
             welcomeShownThisWorld = false;
@@ -450,6 +573,12 @@ namespace HandbookOpt
 
         public override void Dispose()
         {
+            RestorePickerWorldInteraction();
+            if (pickerWorldInteractionTickListener != 0)
+            {
+                try { Capi?.Event?.UnregisterGameTickListener(pickerWorldInteractionTickListener); } catch { }
+                pickerWorldInteractionTickListener = 0;
+            }
             VanillaHandbookSearchIndex.Reset();
             if (clientPendingSelectionTickListener != 0)
             {
@@ -490,12 +619,13 @@ namespace HandbookOpt
         public readonly Dictionary<GridRecipe, int> RecipeOrder;
         public readonly List<GridRecipe> WildcardRecipes;
         // Precomputed recipe-identity lookup: server selection packets must not rescan
-        // thousands of recipes and rebuild output signatures every two seconds. The main
-        // map stores one recipe per key; a list is allocated only for actual key collisions.
+        // thousands of recipes and rebuild output signatures. Full recipe identity includes
+        // the output, so it can distinguish same-name/same-input ALT alternatives.
+        // The main map stores one recipe per key; a list is allocated only for true collisions.
         public readonly Dictionary<string, GridRecipe> RecipeByIdentity;
         public readonly Dictionary<string, List<GridRecipe>> DuplicateRecipesByIdentity;
-        // The fully qualified recipe asset name is the primary network selector. It avoids
-        // relying on peer-specific serialization of complex ingredient conditions.
+        // Asset-name lookups are a conservative fallback. Names can intentionally collide
+        // in modded ALT families, so they are accepted only when one live matching recipe remains.
         public readonly Dictionary<string, GridRecipe> RecipeByAssetName;
         public readonly Dictionary<string, List<GridRecipe>> DuplicateRecipesByAssetName;
         // Stable fallback key excludes Tags conditions. Only used if the full asset name and
@@ -735,10 +865,14 @@ namespace HandbookOpt
     [HarmonyPatch(typeof(GuiDialogHandbook), nameof(GuiDialogHandbook.FilterItems))]
     public static class FilterItemsPatch
     {
+        // Do not install the vanilla Handbook search interception when this module is disabled.
+        public static bool Prepare() => HandbookOptMod.Config.VanillaHandbookSearchOptimization;
+
         [HarmonyPrefix]
         [HarmonyPriority(Priority.First)]
         public static bool Prefix(GuiDialogHandbook __instance)
         {
+            if (!HandbookOptMod.Config.VanillaHandbookSearchOptimization) return true;
             try
             {
                 var fiLoading = AccessTools.Field(typeof(GuiDialogHandbook), "loadingPagesAsync");
@@ -978,10 +1112,14 @@ namespace HandbookOpt
     [HarmonyPatch(typeof(GuiDialogHandbook), nameof(GuiDialogHandbook.OnGuiClosed))]
     public static class OnClosedPatch
     {
+        // Leave vanilla/other mods in control of Handbook close handling when disabled.
+        public static bool Prepare() => HandbookOptMod.Config.VanillaHandbookSearchOptimization;
+
         [HarmonyPrefix]
         [HarmonyPriority(Priority.First)]
         public static void Prefix(GuiDialogHandbook __instance)
         {
+            if (!HandbookOptMod.Config.VanillaHandbookSearchOptimization) return;
             try
             {
                 var fiHistory = AccessTools.Field(typeof(GuiDialogHandbook), "browseHistory");
@@ -1050,10 +1188,14 @@ namespace HandbookOpt
     [HarmonyPatch(typeof(CollectibleBehaviorHandbookTextAndExtraInfo), "GetHandbookInfo")]
     public static class GetHandbookInfoPatch
     {
+        // Do not intercept item-detail generation when this cache is disabled.
+        public static bool Prepare() => HandbookOptMod.Config.HandbookItemDetailCache;
+
         [HarmonyPrefix]
         [HarmonyPriority(Priority.Last)]
         public static bool Prefix(ItemSlot inSlot, ref RichTextComponentBase[] __result)
         {
+            if (!HandbookOptMod.Config.HandbookItemDetailCache) return true;
             try
             {
                 var stack = inSlot?.Itemstack;
@@ -1072,6 +1214,7 @@ namespace HandbookOpt
         [HarmonyPostfix]
         public static void Postfix(ItemSlot inSlot, RichTextComponentBase[] __result)
         {
+            if (!HandbookOptMod.Config.HandbookItemDetailCache) return;
             try
             {
                 var stack = inSlot?.Itemstack;
@@ -1089,6 +1232,9 @@ namespace HandbookOpt
     [HarmonyPatch(typeof(GuiHandbookMealRecipePage), nameof(GuiHandbookMealRecipePage.RenderListEntryTo))]
     public static class MealListRenderPatch
     {
+        // Do not intercept meal rendering when this refresh optimization is disabled.
+        public static bool Prepare() => HandbookOptMod.Config.MealRecipeFix;
+
         // page instance -> next allowed regen time (seconds remaining style)
         static readonly ConditionalWeakTable<object, MealRenderState> States =
             new ConditionalWeakTable<object, MealRenderState>();
@@ -1103,6 +1249,7 @@ namespace HandbookOpt
         [HarmonyPriority(Priority.First)]
         public static void Prefix(GuiHandbookMealRecipePage __instance, float dt)
         {
+            if (!HandbookOptMod.Config.MealRecipeFix) return;
             try
             {
                 // El metodo original hace: secondsVisible -= dt; if <= 0 then secondsVisible = 1; regenerate
@@ -1144,6 +1291,7 @@ namespace HandbookOpt
             public string RecipeAssetKey;
             public string RecipeKey;
             public string FallbackRecipeKey;
+            public string ResolvedRecipeKey;
             public IPlayer Player;
             public IWorldAccessor World;
             public long ExpiresAt;
@@ -1180,7 +1328,7 @@ namespace HandbookOpt
         static string ServerPlayerKey(IPlayer player) => !string.IsNullOrWhiteSpace(player?.PlayerUID)
             ? player.PlayerUID : player?.PlayerName ?? string.Empty;
 
-        static void QueuePendingServerSelection(IPlayer player, string recipeAssetKey, string recipeKey, string fallbackRecipeKey)
+        static void QueuePendingServerSelection(IPlayer player, string recipeAssetKey, string recipeKey, string fallbackRecipeKey, string resolvedRecipeKey)
         {
             string playerKey = ServerPlayerKey(player);
             IWorldAccessor world = HandbookOptMod.ServerApi?.World;
@@ -1193,6 +1341,7 @@ namespace HandbookOpt
                     RecipeAssetKey = recipeAssetKey ?? string.Empty,
                     RecipeKey = recipeKey ?? string.Empty,
                     FallbackRecipeKey = fallbackRecipeKey ?? string.Empty,
+                    ResolvedRecipeKey = resolvedRecipeKey ?? string.Empty,
                     Player = player,
                     World = world,
                     ExpiresAt = Environment.TickCount64 + PendingServerSelectionLifetimeMs
@@ -1236,7 +1385,7 @@ namespace HandbookOpt
             }
         }
 
-        static void RemovePendingServerSelection(IPlayer player, string recipeAssetKey, string recipeKey, string fallbackRecipeKey)
+        static void RemovePendingServerSelection(IPlayer player, string recipeAssetKey, string recipeKey, string fallbackRecipeKey, string resolvedRecipeKey)
         {
             string playerKey = ServerPlayerKey(player);
             if (string.IsNullOrWhiteSpace(playerKey)) return;
@@ -1246,7 +1395,8 @@ namespace HandbookOpt
                 // An older attempt must not remove a newer, different selection.
                 if (string.Equals(current.RecipeAssetKey, recipeAssetKey ?? string.Empty, StringComparison.Ordinal)
                     && string.Equals(current.RecipeKey, recipeKey ?? string.Empty, StringComparison.Ordinal)
-                    && string.Equals(current.FallbackRecipeKey, fallbackRecipeKey ?? string.Empty, StringComparison.Ordinal))
+                    && string.Equals(current.FallbackRecipeKey, fallbackRecipeKey ?? string.Empty, StringComparison.Ordinal)
+                    && string.Equals(current.ResolvedRecipeKey, resolvedRecipeKey ?? string.Empty, StringComparison.Ordinal))
                     PendingServerSelections.Remove(playerKey);
             }
         }
@@ -1256,7 +1406,8 @@ namespace HandbookOpt
             if (recipe == null) return false;
             return !string.IsNullOrWhiteSpace(recipe.Name?.ToString())
                 || !string.IsNullOrWhiteSpace(RecipeIdentity(recipe))
-                || !string.IsNullOrWhiteSpace(RecipeFallbackIdentity(recipe));
+                || !string.IsNullOrWhiteSpace(RecipeFallbackIdentity(recipe))
+                || !string.IsNullOrWhiteSpace(ResolvedRecipeIdentity(recipe));
         }
 
         static bool QueuePendingClientSelection(GridRecipe recipe, InventoryBase inventory, IWorldAccessor world)
@@ -1354,6 +1505,9 @@ namespace HandbookOpt
             if (!string.IsNullOrWhiteSpace(pending.FallbackRecipeKey)
                 && (index.RecipeByFallbackIdentity.ContainsKey(pending.FallbackRecipeKey)
                     || index.DuplicateRecipesByFallbackIdentity.ContainsKey(pending.FallbackRecipeKey))) return true;
+            // ResolvedRecipeKey is deliberately not pre-indexed: it is calculated only for
+            // the selected recipe and current live-grid candidates, so allow its retry path.
+            if (!string.IsNullOrWhiteSpace(pending.ResolvedRecipeKey)) return true;
             return false;
         }
 
@@ -1364,6 +1518,11 @@ namespace HandbookOpt
                 ICoreServerAPI api = HandbookOptMod.ServerApi;
                 IWorldAccessor world = api?.World;
                 if (api == null || world == null) return;
+                if (!GridRecipePickerOwnership.IsHandbookOptOwner(api))
+                {
+                    ClearPendingServerSelections();
+                    return;
+                }
 
                 List<KeyValuePair<string, PendingServerSelection>> pendingItems;
                 lock (PendingServerSelectionLock)
@@ -1419,7 +1578,7 @@ namespace HandbookOpt
                         // The latest request is attempted only through ready indexes. A temporarily
                         // incomplete grid leaves it pending until the next tick or its 10s expiry.
                         ApplyServerRecipeSelection(pending.Player, pending.RecipeAssetKey, pending.RecipeKey,
-                            pending.FallbackRecipeKey, queueOnFailure: false);
+                            pending.FallbackRecipeKey, pending.ResolvedRecipeKey, queueOnFailure: false);
                     }
                     catch (Exception e)
                     {
@@ -1443,8 +1602,13 @@ namespace HandbookOpt
         {
             try
             {
-                if (!TryPeekPendingClientSelection(out PendingClientSelection pending)) return;
                 ICoreClientAPI api = HandbookOptMod.Capi;
+                if (api != null && !GridRecipePickerOwnership.IsHandbookOptOwner(api))
+                {
+                    ClearPendingClientSelection();
+                    return;
+                }
+                if (!TryPeekPendingClientSelection(out PendingClientSelection pending)) return;
                 IPlayer player = api?.World?.Player;
                 InventoryBase inventory = player?.InventoryManager?.GetOwnInventory("craftinggrid") as InventoryBase;
                 if (api == null || player == null || inventory == null) return;
@@ -1482,10 +1646,46 @@ namespace HandbookOpt
             return t == null ? null : AccessTools.Method(t, "FindMatchingRecipe");
         }
 
+        public struct FindMatchingRecipeState
+        {
+            public bool CanInspectOutput;
+            public bool HadOutput;
+        }
+
+        static FindMatchingRecipeState CaptureFindMatchingRecipeState(object inventory)
+        {
+            var state = new FindMatchingRecipeState();
+            try
+            {
+                InventoryBase inv = inventory as InventoryBase;
+                if (inv == null || inv.Count <= 0) return state;
+                ItemSlot outputSlot = inv[inv.Count - 1];
+                if (outputSlot == null) return state;
+                state.CanInspectOutput = true;
+                state.HadOutput = outputSlot.Itemstack != null;
+            }
+            catch
+            {
+                state.CanInspectOutput = false;
+                state.HadOutput = false;
+            }
+            return state;
+        }
+
         [HarmonyPrefix]
         [HarmonyPriority(Priority.First)]
-        public static bool Prefix(object __instance)
+        public static bool Prefix(object __instance, out FindMatchingRecipeState __state)
         {
+            InventoryBase ownerInventory = __instance as InventoryBase;
+            if (ownerInventory?.Api == null || !GridRecipePickerOwnership.IsHandbookOptOwner(ownerInventory.Api))
+            {
+                __state = default(FindMatchingRecipeState);
+                return true;
+            }
+
+            // Capture the authoritative server output before either our optimized matcher
+            // or vanilla FindMatchingRecipe can clear/rebuild it.
+            __state = CaptureFindMatchingRecipeState(__instance);
             try
             {
                 var inv = __instance as InventoryBase;
@@ -1533,7 +1733,7 @@ namespace HandbookOpt
                     // Do not run native/optimized matching while an explicit choice is waiting:
                     // the queued selection wins once the index and real grid are ready.
                     if (indexUsable && ApplyServerRecipeSelection(player, pendingSelection.RecipeAssetKey,
-                        pendingSelection.RecipeKey, pendingSelection.FallbackRecipeKey, queueOnFailure: false))
+                        pendingSelection.RecipeKey, pendingSelection.FallbackRecipeKey, pendingSelection.ResolvedRecipeKey, queueOnFailure: false))
                         return false;
                     ClearNativeMatchStateIfNeeded(__instance, outputSlot);
                     state.Previous = null;
@@ -1543,37 +1743,20 @@ namespace HandbookOpt
                     return false;
                 }
 
-                bool sameGrid = state.GridKey == gridKey;
-                bool sameComposition = !string.IsNullOrEmpty(state.GridCompositionKey)
-                    && string.Equals(state.GridCompositionKey, compositionKey, StringComparison.Ordinal);
-
-                // Bulk crafting changes stack counts (and hammer durability) after each craft.
-                // Keep the selected recipe when the same ingredient types remain in the same
-                // slots and that recipe still matches. A genuinely different grid or an invalid
-                // selected recipe still resets the chooser to native catalog order.
-                bool preserveSelectionAcrossCountChange = !sameGrid && sameComposition
-                    && state.Previous != null && state.Previous.Enabled
-                    && state.Previous.Matches(player, world, slots, gridWidth);
-                if (!sameGrid && !preserveSelectionAcrossCountChange)
-                {
-                    state.Previous = null;
-                    state.ExplicitServerSelection = false;
-                }
-                else if (preserveSelectionAcrossCountChange)
-                {
-                    state.GridKey = gridKey;
-                }
+                // Do not discard an explicit choice merely because a slot/count changed.
+                // The full matching set below decides whether that exact GridRecipe still
+                // belongs to the live candidate list. Only an index/world replacement that
+                // no longer contains the same recipe object invalidates the reference early.
                 if (!ReferenceEquals(state.Index, index))
                 {
-                    bool preserveServerSelection = state.ExplicitServerSelection
-                        && (sameGrid || preserveSelectionAcrossCountChange)
-                        && state.Previous != null && ContainsRecipeReference(world.GridRecipes, state.Previous);
+                    bool previousStillInWorld = state.Previous != null
+                        && ContainsRecipeReference(world.GridRecipes, state.Previous);
                     state.Index = index;
-                    if (!preserveServerSelection)
+                    if (!previousStillInWorld)
                     {
                         state.Previous = null;
                         state.GridKey = null;
-                    state.ExplicitServerSelection = false;
+                        state.ExplicitServerSelection = false;
                     }
                 }
                 state.GridCompositionKey = compositionKey;
@@ -1605,59 +1788,44 @@ namespace HandbookOpt
                     return false;
                 }
 
-                // Candidatos desde el índice por IDs exactos. La verificación final sigue
-                // usando GridRecipe.Matches para conservar comodines, tags, atributos,
-                // formas y reglas propias de los mods.
-                var candidateSet = new HashSet<GridRecipe>();
-                foreach (int id in filledIds)
-                {
-                    if (!index.RecipesByItemId.TryGetValue(id, out List<GridRecipe> list)) continue;
-                    for (int i = 0; i < list.Count; i++) candidateSet.Add(list[i]);
-                }
-                List<GridRecipe> wild = index.WildcardRecipes;
-                for (int i = 0; i < wild.Count; i++) candidateSet.Add(wild[i]);
+                // Evalúa TODAS las coincidencias reales, en el mismo orden que
+                // World.GridRecipes. Si la receta elegida por el jugador sigue siendo
+                // candidata, se conserva; si dejó de coincidir, se vuelve a la primera
+                // coincidencia nativa. No se escribe una salida manualmente.
+                List<GridRecipe> matchingRecipes = CollectMatchingRecipes(
+                    index, player, world, slots, filledIds, gridWidth);
 
-                if (candidateSet.Count == 0)
+                if (matchingRecipes.Count == 0)
                 {
+                    // Índice completo + ninguna candidata válida: reflejar el estado nativo
+                    // de "sin receta" sin ejecutar la búsqueda global que acabamos de evitar.
                     ClearNativeMatchState(__instance, outputSlot);
                     ClearRecipeMatches(state, gridKey);
                     return false;
                 }
 
-                var candidates = new List<GridRecipe>(candidateSet);
-                candidates.Sort((a, b) =>
-                {
-                    int ai = index.RecipeOrder.TryGetValue(a, out int av) ? av : int.MaxValue;
-                    int bi = index.RecipeOrder.TryGetValue(b, out int bv) ? bv : int.MaxValue;
-                    return ai.CompareTo(bi);
-                });
-
-                // Preserve native catalog order and stop after the first valid match. The
-                // old output-slot carousel is not active; only the picker UI selects variants.
                 GridRecipe found = null;
-                for (int i = 0; i < candidates.Count; i++)
+                bool keptExplicitSelection = false;
+                GridRecipe previous = state.Previous;
+                if (previous != null)
                 {
-                    GridRecipe recipe = candidates[i];
-                    if (recipe == null || !recipe.Enabled) continue;
-                    if (!HasAllExactIngredientsPresent(recipe, filledIds, gridWidth)) continue;
-                    if (!recipe.Matches(player, world, slots, gridWidth)) continue;
-                    found = recipe;
-                    break;
-                }
-                if (found != null)
-                {
-                    // Mantener la salida nativa: la primera coincidencia en orden de catálogo.
-                    if (!InvokeNativeFoundMatch(__instance, found)) return true;
-                    state.Previous = found;
-                    state.GridKey = gridKey;
-                    state.ExplicitServerSelection = false;
-                    return false;
+                    for (int i = 0; i < matchingRecipes.Count; i++)
+                    {
+                        if (!ReferenceEquals(matchingRecipes[i], previous)) continue;
+                        found = previous;
+                        keptExplicitSelection = state.ExplicitServerSelection;
+                        break;
+                    }
                 }
 
-                // Índice completo + ninguna candidata válida: reflejar el estado nativo
-                // de "sin receta" sin ejecutar la búsqueda global que acabamos de evitar.
-                ClearNativeMatchState(__instance, outputSlot);
-                ClearRecipeMatches(state, gridKey);
+                // Sin una selección explícita todavía válida, el orden del motor decide.
+                if (found == null) found = matchingRecipes[0];
+
+                if (!InvokeNativeFoundMatch(__instance, found)) return true;
+                state.Previous = found;
+                state.GridKey = gridKey;
+                state.GridCompositionKey = compositionKey;
+                state.ExplicitServerSelection = keptExplicitSelection;
                 return false;
             }
             catch (Exception e)
@@ -1698,6 +1866,66 @@ namespace HandbookOpt
                 key.Append(id).Append(';');
             }
             return key.ToString();
+        }
+
+        // Build the complete set of recipes accepted by the engine's actual matching rules,
+        // while retaining the native World.GridRecipes order. This mirrors the deterministic
+        // selection strategy used by Improved Handbook Recipe Helper: keep an explicit choice
+        // only while that exact recipe remains in the live matching set; otherwise use the first
+        // native candidate. The index only narrows candidates; GridRecipe.Matches stays authoritative.
+        static List<GridRecipe> CollectMatchingRecipes(
+            GridRecipeIndex index,
+            IPlayer player,
+            IWorldAccessor world,
+            ItemSlot[] slots,
+            HashSet<int> filledIds,
+            int gridWidth)
+        {
+            var matching = new List<GridRecipe>();
+            if (index == null || !index.IsReady || index.RecipesByItemId == null
+                || player == null || world?.GridRecipes == null || slots == null || filledIds == null)
+                return matching;
+
+            var candidateSet = new HashSet<GridRecipe>();
+            foreach (int id in filledIds)
+            {
+                if (!index.RecipesByItemId.TryGetValue(id, out List<GridRecipe> list) || list == null) continue;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    GridRecipe candidate = list[i];
+                    if (candidate != null) candidateSet.Add(candidate);
+                }
+            }
+
+            List<GridRecipe> wildcards = index.WildcardRecipes;
+            if (wildcards != null)
+            {
+                for (int i = 0; i < wildcards.Count; i++)
+                {
+                    GridRecipe candidate = wildcards[i];
+                    if (candidate != null) candidateSet.Add(candidate);
+                }
+            }
+
+            if (candidateSet.Count == 0) return matching;
+
+            var candidates = new List<GridRecipe>(candidateSet);
+            candidates.Sort((a, b) =>
+            {
+                int ai = index.RecipeOrder.TryGetValue(a, out int av) ? av : int.MaxValue;
+                int bi = index.RecipeOrder.TryGetValue(b, out int bv) ? bv : int.MaxValue;
+                return ai.CompareTo(bi);
+            });
+
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                GridRecipe recipe = candidates[i];
+                if (recipe == null || !recipe.Enabled) continue;
+                if (!HasAllExactIngredientsPresent(recipe, filledIds, gridWidth)) continue;
+                if (!recipe.Matches(player, world, slots, gridWidth)) continue;
+                matching.Add(recipe);
+            }
+            return matching;
         }
 
         static bool TryReadGrid(
@@ -1751,6 +1979,8 @@ namespace HandbookOpt
             new ConditionalWeakTable<GridRecipe, RecipeIdentityCacheEntry>();
         static readonly ConditionalWeakTable<GridRecipe, RecipeIdentityCacheEntry> RecipeFallbackIdentityCache =
             new ConditionalWeakTable<GridRecipe, RecipeIdentityCacheEntry>();
+        static readonly ConditionalWeakTable<GridRecipe, RecipeIdentityCacheEntry> ResolvedRecipeIdentityCache =
+            new ConditionalWeakTable<GridRecipe, RecipeIdentityCacheEntry>();
 
         public static string RecipeIdentity(GridRecipe recipe)
         {
@@ -1789,6 +2019,21 @@ namespace HandbookOpt
             try
             {
                 return RecipeFallbackIdentityCache.GetValue(recipe, BuildRecipeFallbackIdentity).Value ?? string.Empty;
+            }
+            catch { return string.Empty; }
+        }
+
+        /// <summary>
+        /// Supplemental resolved-stack fingerprint for client/server synchronization.
+        /// It is computed on demand for a selected recipe or a live matching candidate;
+        /// it is deliberately not part of the global recipe index.
+        /// </summary>
+        public static string ResolvedRecipeIdentity(GridRecipe recipe)
+        {
+            if (recipe == null) return string.Empty;
+            try
+            {
+                return ResolvedRecipeIdentityCache.GetValue(recipe, BuildResolvedRecipeIdentity).Value ?? string.Empty;
             }
             catch { return string.Empty; }
         }
@@ -1838,10 +2083,9 @@ namespace HandbookOpt
 
         static RecipeIdentityCacheEntry BuildRecipeIdentity(GridRecipe recipe)
         {
-            // This fingerprint is a secondary selector, not the main network identity.
-            // Tag-based conditions are deliberately left unkeyed here because their runtime
-            // serialization may differ by peer. The full domain-qualified recipe asset name
-            // is sent separately and validated against the actual server-side grid.
+            // Supplemental recipe fingerprint used only after the normal V2 identity fails.
+            // Condition internals are not serialized here: the server first filters by the live
+            // crafting grid, then accepts this key only when exactly one candidate matches.
             string ingredients = BuildResolvedIngredientsIdentity(recipe, includeTagConditions: true);
             if (string.IsNullOrEmpty(ingredients))
                 return new RecipeIdentityCacheEntry { Value = string.Empty };
@@ -1880,6 +2124,152 @@ namespace HandbookOpt
             AppendIdentityField(key, outputQuantity.ToString(System.Globalization.CultureInfo.InvariantCulture));
             AppendIdentityField(key, HashText(properties.ToString()));
             return new RecipeIdentityCacheEntry { Value = key.ToString() };
+        }
+
+        static RecipeIdentityCacheEntry BuildResolvedRecipeIdentity(GridRecipe recipe)
+        {
+            // Supplemental recipe fingerprint used only after the normal V2 identity fails.
+            // Condition internals are not serialized here: the server first filters by the live
+            // crafting grid, then accepts this key only when exactly one candidate matches.
+            string ingredients = BuildResolvedRecipeIngredientsIdentity(recipe);
+            if (string.IsNullOrEmpty(ingredients))
+                return new RecipeIdentityCacheEntry { Value = string.Empty };
+
+            ItemStack output = recipe.Output?.ResolvedItemStack;
+            string outputCode = output?.Collectible?.Code?.ToString()
+                ?? recipe.Output?.Code?.ToString() ?? string.Empty;
+            string outputClass = output?.Class.ToString() ?? string.Empty;
+            int outputQuantity = output?.StackSize ?? recipe.Output?.StackSize ?? 0;
+
+            string outputAttributes = string.Empty;
+            string recipeAttributes = string.Empty;
+            try { outputAttributes = recipe.Output?.ResolvedItemStack?.Attributes?.ToJsonToken() ?? string.Empty; } catch { }
+            try { recipeAttributes = recipe.Attributes?.Token?.ToString() ?? string.Empty; } catch { }
+            string outputRecipeAttributes = string.Empty;
+            try { outputRecipeAttributes = recipe.Output?.RecipeAttributes?.Token?.ToString() ?? string.Empty; } catch { }
+
+            StringBuilder properties = new StringBuilder(256);
+            AppendIdentityField(properties, "recipe-identity-v3");
+            AppendIdentityField(properties, ingredients);
+            AppendIdentityField(properties, outputAttributes);
+            AppendIdentityField(properties, outputRecipeAttributes);
+            AppendIdentityField(properties, recipe.Width.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            AppendIdentityField(properties, recipe.Height.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            AppendIdentityField(properties, recipe.Shapeless ? "1" : "0");
+            AppendIdentityField(properties, recipe.RecipeGroup.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            AppendIdentityField(properties, recipe.RequiresTrait ?? string.Empty);
+            AppendIdentityField(properties, recipe.CopyAttributesFrom ?? string.Empty);
+            AppendIdentityField(properties, recipe.AverageDurability ? "1" : "0");
+            AppendIdentityField(properties, string.Join("\u001f", recipe.MergeAttributesFrom ?? Array.Empty<string>()));
+            AppendIdentityField(properties, recipeAttributes);
+
+            StringBuilder key = new StringBuilder(192);
+            AppendIdentityField(key, "handbookopt-recipe-key-v3");
+            // Use the complete domain-qualified asset location, not only its short name.
+            AppendIdentityField(key, recipe.Name?.ToString() ?? string.Empty);
+            AppendIdentityField(key, outputCode);
+            AppendIdentityField(key, outputClass);
+            AppendIdentityField(key, outputQuantity.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            AppendIdentityField(key, HashText(properties.ToString()));
+            return new RecipeIdentityCacheEntry { Value = key.ToString() };
+        }
+
+        static string BuildResolvedRecipeIngredientsIdentity(GridRecipe recipe)
+        {
+            CraftingRecipeIngredient[] resolved = recipe?.ResolvedIngredients;
+            if (resolved == null || resolved.Length == 0) return string.Empty;
+
+            var cells = new List<string>(resolved.Length);
+            bool hasIngredient = false;
+            for (int i = 0; i < resolved.Length; i++)
+            {
+                CraftingRecipeIngredient ingredient = resolved[i];
+                if (ingredient == null)
+                {
+                    // Shaped recipes need empty cells and positions to remain distinct.
+                    if (!recipe.Shapeless) cells.Add(string.Empty);
+                    continue;
+                }
+                hasIngredient = true;
+
+                string ingredientType;
+                string code;
+                string attributes;
+                string ingredientRecipeAttributes;
+                string returnedStackIdentity;
+                try
+                {
+                    // Custom subclasses are allowed. Their concrete type is included as a
+                    // discriminator; the server still validates the live grid with Matches().
+                    ingredientType = ingredient.GetType().FullName ?? ingredient.GetType().Name;
+                    // Tag/attribute conditions are validated by the live candidate match. Their
+                    // internal condition objects are intentionally not serialized into a hash.
+                    code = ingredient.MatchingType == EnumRecipeMatchType.Exact
+                        ? ingredient.ResolvedItemStack?.Collectible?.Code?.ToString() ?? ingredient.Code?.ToString() ?? string.Empty
+                        : ingredient.Code?.ToString() ?? ingredient.ResolvedItemStack?.Collectible?.Code?.ToString() ?? string.Empty;
+                    attributes = ingredient.MatchingType == EnumRecipeMatchType.Exact
+                        ? ingredient.ResolvedItemStack?.Attributes?.ToJsonToken() ?? string.Empty
+                        : string.Empty;
+                    ingredientRecipeAttributes = ingredient.RecipeAttributes?.Token?.ToString() ?? string.Empty;
+
+                    // Returned containers/tools are part of recipe behavior. Fingerprint their
+                    // stable stack data instead of disabling the supplemental identity entirely.
+                    JsonItemStack returnedStack = ingredient.ReturnedStack;
+                    if (returnedStack == null)
+                    {
+                        returnedStackIdentity = string.Empty;
+                    }
+                    else
+                    {
+                        string returnedCode = returnedStack.Code?.ToString() ?? string.Empty;
+                        if (string.IsNullOrWhiteSpace(returnedCode)) return string.Empty;
+                        StringBuilder returned = new StringBuilder(128);
+                        AppendIdentityField(returned, returnedCode);
+                        AppendIdentityField(returned, returnedStack.Type.ToString());
+                        AppendIdentityField(returned, returnedStack.StackSize.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                        AppendIdentityField(returned, returnedStack.Attributes?.Token?.ToString() ?? string.Empty);
+                        returnedStackIdentity = HashText(returned.ToString());
+                    }
+                }
+                catch { return string.Empty; }
+                if (string.IsNullOrWhiteSpace(code)) return string.Empty;
+
+                var allowedVariants = ingredient.MatchingType == EnumRecipeMatchType.Exact
+                    ? new List<string>()
+                    : new List<string>(ingredient.AllowedVariants ?? Array.Empty<string>());
+                var skippedVariants = ingredient.MatchingType == EnumRecipeMatchType.Exact
+                    ? new List<string>()
+                    : new List<string>(ingredient.SkipVariants ?? Array.Empty<string>());
+                allowedVariants.Sort(StringComparer.Ordinal);
+                skippedVariants.Sort(StringComparer.Ordinal);
+
+                StringBuilder item = new StringBuilder(224);
+                AppendIdentityField(item, ingredientType);
+                AppendIdentityField(item, ((int)ingredient.Type).ToString(System.Globalization.CultureInfo.InvariantCulture));
+                AppendIdentityField(item, ((int)ingredient.MatchingType).ToString(System.Globalization.CultureInfo.InvariantCulture));
+                AppendIdentityField(item, code);
+                AppendIdentityField(item, (ingredient.Quantity > 0 ? ingredient.Quantity : 1).ToString(System.Globalization.CultureInfo.InvariantCulture));
+                AppendIdentityField(item, string.Join("\u001f", allowedVariants));
+                AppendIdentityField(item, string.Join("\u001f", skippedVariants));
+                AppendIdentityField(item, attributes);
+                AppendIdentityField(item, ingredientRecipeAttributes);
+                AppendIdentityField(item, returnedStackIdentity);
+                AppendIdentityField(item, ingredient.Id ?? string.Empty);
+                AppendIdentityField(item, ingredient.Consume ? "1" : "0");
+                // IsTool and ToolDurabilityCost are normalized into Consume/DurabilityChange
+                // before serialization; Break is not serialized by CraftingRecipeIngredient.
+                AppendIdentityField(item, ingredient.DurabilityChange.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                cells.Add(item.ToString());
+            }
+            if (!hasIngredient) return string.Empty;
+
+            // Shapeless recipes are a multiset; their source order is not meaningful.
+            if (recipe.Shapeless) cells.Sort(StringComparer.Ordinal);
+            StringBuilder signature = new StringBuilder(cells.Count * 64);
+            AppendIdentityField(signature, recipe.Shapeless ? "shapeless" : "shaped");
+            AppendIdentityField(signature, cells.Count.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            for (int i = 0; i < cells.Count; i++) AppendIdentityField(signature, cells[i]);
+            return HashText(signature.ToString());
         }
 
         static string BuildResolvedIngredientsIdentity(GridRecipe recipe, bool includeTagConditions)
@@ -1989,6 +2379,7 @@ namespace HandbookOpt
             try
             {
                 ICoreClientAPI api = HandbookOptMod.Capi;
+                if (!GridRecipePickerOwnership.IsHandbookOptOwner(api)) return false;
                 IPlayer player = api?.World?.Player;
                 IWorldAccessor world = api?.World;
                 InventoryBase inventory = player?.InventoryManager?.GetOwnInventory("craftinggrid") as InventoryBase;
@@ -2083,16 +2474,18 @@ namespace HandbookOpt
             return PendingClientSelectionAttempt.Applied;
         }
 
-        public static bool ApplyServerRecipeSelection(IPlayer player, string recipeAssetKey, string recipeKey, string fallbackRecipeKey, bool queueOnFailure = false)
+        public static bool ApplyServerRecipeSelection(IPlayer player, string recipeAssetKey, string recipeKey,
+            string fallbackRecipeKey, string resolvedRecipeKey, bool queueOnFailure = false)
         {
             try
             {
                 ICoreServerAPI api = HandbookOptMod.ServerApi;
+                if (!GridRecipePickerOwnership.IsHandbookOptOwner(api)) return false;
                 IWorldAccessor world = api?.World;
                 InventoryBase inventory = player?.InventoryManager?.GetOwnInventory("craftinggrid") as InventoryBase;
                 if (api == null || world?.GridRecipes == null || player == null || inventory == null) return false;
                 if (string.IsNullOrWhiteSpace(recipeAssetKey) && string.IsNullOrWhiteSpace(recipeKey)
-                    && string.IsNullOrWhiteSpace(fallbackRecipeKey)) return false;
+                    && string.IsNullOrWhiteSpace(fallbackRecipeKey) && string.IsNullOrWhiteSpace(resolvedRecipeKey)) return false;
                 GridRecipeIndex index = HandbookOptMod.ServerGridIndex;
                 bool indexUsable = index != null && index.IsReady && ReferenceEquals(index.World, world)
                     && world.GridRecipes.Count == index.SourceRecipeCount;
@@ -2100,185 +2493,129 @@ namespace HandbookOpt
                 {
                     // Queue only the latest client request and wait for the published index.
                     // In particular, do not scan every live GridRecipe per incoming packet.
-                    if (queueOnFailure) QueuePendingServerSelection(player, recipeAssetKey, recipeKey, fallbackRecipeKey);
+                    if (queueOnFailure) QueuePendingServerSelection(player, recipeAssetKey, recipeKey, fallbackRecipeKey, resolvedRecipeKey);
                     return false;
                 }
 
                 if (!TryReadGrid(inventory, out ItemSlot[] slots, out HashSet<int> filledIds, out int filled, out int gridWidth, out string gridKey))
                 {
-                    if (queueOnFailure) QueuePendingServerSelection(player, recipeAssetKey, recipeKey, fallbackRecipeKey);
+                    if (queueOnFailure) QueuePendingServerSelection(player, recipeAssetKey, recipeKey, fallbackRecipeKey, resolvedRecipeKey);
                     return false;
                 }
                 if (filled == 0)
                 {
-                    if (queueOnFailure) QueuePendingServerSelection(player, recipeAssetKey, recipeKey, fallbackRecipeKey);
+                    if (queueOnFailure) QueuePendingServerSelection(player, recipeAssetKey, recipeKey, fallbackRecipeKey, resolvedRecipeKey);
+                    return false;
+                }
+
+                // Resolve the requested recipe against the complete list of recipes that
+                // actually match the server's live grid. Prefer the full recipe identity
+                // (which includes the output) before the possibly duplicated asset/name key.
+                // This is important for recipe families where two entries share inputs and
+                // RecipeBase.Name but intentionally produce different outputs.
+                List<GridRecipe> matchingRecipes = CollectMatchingRecipes(
+                    index, player, world, slots, filledIds, gridWidth);
+                if (matchingRecipes.Count == 0)
+                {
+                    if (queueOnFailure) QueuePendingServerSelection(player, recipeAssetKey, recipeKey, fallbackRecipeKey, resolvedRecipeKey);
                     return false;
                 }
 
                 GridRecipe selected = null;
-                bool assetIdentityKnown = false;
-                bool primaryIdentityKnown = false;
                 bool usedAssetIdentity = false;
                 bool usedFallbackIdentity = false;
+                bool usedResolvedIdentity = false;
+                bool primaryIdentityKnown = false;
 
-                // First resolve by the full domain-qualified recipe asset name. This is the
-                // stable selector: it doesn't depend on serializing complex Tags conditions
-                // into byte-identical JSON on client and server. Always validate against the
-                // server's real grid and reject ambiguous same-name candidates.
-                if (!string.IsNullOrWhiteSpace(recipeAssetKey))
+                // Keep the original V2 identity as the first and unchanged resolver.
+                if (!string.IsNullOrWhiteSpace(recipeKey))
                 {
-                    List<GridRecipe> assetCandidates = null;
-                    GridRecipe singleAsset = null;
-                    if (indexUsable)
+                    primaryIdentityKnown = index.RecipeByIdentity.ContainsKey(recipeKey)
+                        || index.DuplicateRecipesByIdentity.ContainsKey(recipeKey);
+                    int identityMatches = 0;
+                    for (int i = 0; i < matchingRecipes.Count; i++)
                     {
-                        if (index.DuplicateRecipesByAssetName.TryGetValue(recipeAssetKey, out List<GridRecipe> duplicateAssets))
-                        {
-                            assetIdentityKnown = true;
-                            assetCandidates = duplicateAssets;
-                        }
-                        else if (index.RecipeByAssetName.TryGetValue(recipeAssetKey, out GridRecipe assetRecipe))
-                        {
-                            assetIdentityKnown = true;
-                            singleAsset = assetRecipe;
-                        }
-                    }
-                    else
-                    {
-                        assetCandidates = new List<GridRecipe>();
-                        for (int i = 0; i < world.GridRecipes.Count; i++)
-                        {
-                            GridRecipe candidate = world.GridRecipes[i];
-                            if (candidate != null && string.Equals(candidate.Name?.ToString(), recipeAssetKey, StringComparison.OrdinalIgnoreCase))
-                                assetCandidates.Add(candidate);
-                        }
-                        assetIdentityKnown = assetCandidates.Count > 0;
+                        GridRecipe candidate = matchingRecipes[i];
+                        if (!string.Equals(RecipeIdentity(candidate), recipeKey, StringComparison.Ordinal)) continue;
+                        selected = candidate;
+                        identityMatches++;
+                        if (identityMatches > 1) break;
                     }
 
-                    if (assetIdentityKnown)
+                    if (identityMatches == 1)
                     {
-                        int matchCount = 0;
-                        IEnumerable<GridRecipe> candidates;
-                        if (assetCandidates != null) candidates = assetCandidates;
-                        else if (singleAsset != null) candidates = new[] { singleAsset };
-                        else candidates = Array.Empty<GridRecipe>();
-                        foreach (GridRecipe candidate in candidates)
-                        {
-                            if (candidate == null || !candidate.Enabled) continue;
-                            if (!HasAllExactIngredientsPresent(candidate, filledIds, gridWidth)) continue;
-                            if (!candidate.Matches(player, world, slots, gridWidth)) continue;
-                            selected = candidate;
-                            matchCount++;
-                            if (matchCount > 1) { selected = null; break; }
-                        }
-                        if (selected != null) usedAssetIdentity = true;
-                        else
-                        {
-                            // The recipe name exists on the server but the grid isn't valid
-                            // for it yet (or the name is ambiguous). Do not choose a different
-                            // recipe just because it happens to match the intermediate grid.
-                            if (queueOnFailure) QueuePendingServerSelection(player, recipeAssetKey, recipeKey, fallbackRecipeKey);
-                            return false;
-                        }
-                    }
-                }
-
-                // If the server doesn't have that asset name (e.g. differing mod sets), try
-                // the full ingredient/output identity. It must match exactly and uniquely.
-                if (selected == null && !assetIdentityKnown && !string.IsNullOrWhiteSpace(recipeKey))
-                {
-                    List<GridRecipe> identityCandidates = null;
-                    GridRecipe singleIdentity = null;
-                    if (indexUsable)
-                    {
-                        if (index.DuplicateRecipesByIdentity.TryGetValue(recipeKey, out List<GridRecipe> duplicateIdentity))
-                            identityCandidates = duplicateIdentity;
-                        else if (index.RecipeByIdentity.TryGetValue(recipeKey, out GridRecipe identityRecipe))
-                            singleIdentity = identityRecipe;
-                    }
-                    else
-                    {
-                        identityCandidates = new List<GridRecipe>();
-                        for (int i = 0; i < world.GridRecipes.Count; i++)
-                        {
-                            GridRecipe candidate = world.GridRecipes[i];
-                            if (candidate != null && string.Equals(RecipeIdentity(candidate), recipeKey, StringComparison.Ordinal))
-                                identityCandidates.Add(candidate);
-                        }
-                    }
-
-                    int matchCount = 0;
-                    IEnumerable<GridRecipe> candidates;
-                    if (identityCandidates != null) candidates = identityCandidates;
-                    else if (singleIdentity != null) candidates = new[] { singleIdentity };
-                    else candidates = Array.Empty<GridRecipe>();
-                    foreach (GridRecipe candidate in candidates)
-                    {
-                        if (candidate == null || !candidate.Enabled) continue;
                         primaryIdentityKnown = true;
-                        if (!HasAllExactIngredientsPresent(candidate, filledIds, gridWidth)) continue;
-                        if (!candidate.Matches(player, world, slots, gridWidth)) continue;
-                        selected = candidate;
-                        matchCount++;
-                        if (matchCount > 1) { selected = null; break; }
                     }
-                    if (selected == null && primaryIdentityKnown)
+                    else
                     {
-                        if (queueOnFailure) QueuePendingServerSelection(player, recipeAssetKey, recipeKey, fallbackRecipeKey);
-                        return false;
+                        selected = null;
                     }
                 }
 
-                // Last resort only when the full asset name and fingerprint are absent on the
-                // server. The fallback omits Tags but keeps ordinary ingredient details, output,
-                // and recipe properties; exactly one actual server-grid match is mandatory.
-                if (selected == null && !assetIdentityKnown && !primaryIdentityKnown
-                    && !string.IsNullOrWhiteSpace(fallbackRecipeKey))
+                // General compatibility resolver: compare the supplemental V3 fingerprint
+                // only with recipes already proven to match the server's current grid.
+                // It is not inserted into, or used to build, either global recipe index.
+                if (selected == null && !string.IsNullOrWhiteSpace(resolvedRecipeKey))
                 {
-                    List<GridRecipe> fallbackCandidates = null;
-                    GridRecipe singleFallback = null;
-                    if (indexUsable)
+                    int resolvedMatches = 0;
+                    for (int i = 0; i < matchingRecipes.Count; i++)
                     {
-                        if (index.DuplicateRecipesByFallbackIdentity.TryGetValue(fallbackRecipeKey, out List<GridRecipe> duplicates))
-                            fallbackCandidates = duplicates;
-                        else if (index.RecipeByFallbackIdentity.TryGetValue(fallbackRecipeKey, out GridRecipe fallback))
-                            singleFallback = fallback;
-                    }
-                    else
-                    {
-                        fallbackCandidates = new List<GridRecipe>();
-                        for (int i = 0; i < world.GridRecipes.Count; i++)
-                        {
-                            GridRecipe candidate = world.GridRecipes[i];
-                            if (candidate != null && string.Equals(RecipeFallbackIdentity(candidate), fallbackRecipeKey, StringComparison.Ordinal))
-                                fallbackCandidates.Add(candidate);
-                        }
-                    }
-
-                    int matchCount = 0;
-                    IEnumerable<GridRecipe> candidates;
-                    if (fallbackCandidates != null) candidates = fallbackCandidates;
-                    else if (singleFallback != null) candidates = new[] { singleFallback };
-                    else candidates = Array.Empty<GridRecipe>();
-                    foreach (GridRecipe candidate in candidates)
-                    {
-                        if (candidate == null || !candidate.Enabled) continue;
-                        if (!HasAllExactIngredientsPresent(candidate, filledIds, gridWidth)) continue;
-                        if (!candidate.Matches(player, world, slots, gridWidth)) continue;
+                        GridRecipe candidate = matchingRecipes[i];
+                        if (!string.Equals(ResolvedRecipeIdentity(candidate), resolvedRecipeKey, StringComparison.Ordinal)) continue;
                         selected = candidate;
-                        matchCount++;
-                        if (matchCount > 1) { selected = null; break; }
+                        resolvedMatches++;
+                        if (resolvedMatches > 1) break;
                     }
-                    if (selected != null) usedFallbackIdentity = true;
-                    else
+                    if (resolvedMatches == 1) usedResolvedIdentity = true;
+                    else selected = null;
+                }
+
+                // Full asset name is also safe when it identifies exactly one candidate in
+                // the live matching set. This covers custom/tag-conditioned recipes whose
+                // peer-specific fields cannot produce a stable supplemental fingerprint.
+                if (selected == null && !string.IsNullOrWhiteSpace(recipeAssetKey))
+                {
+                    int assetMatches = 0;
+                    for (int i = 0; i < matchingRecipes.Count; i++)
                     {
-                        if (queueOnFailure) QueuePendingServerSelection(player, recipeAssetKey, recipeKey, fallbackRecipeKey);
-                        return false;
+                        GridRecipe candidate = matchingRecipes[i];
+                        if (!string.Equals(candidate.Name?.ToString(), recipeAssetKey, StringComparison.OrdinalIgnoreCase)) continue;
+                        selected = candidate;
+                        assetMatches++;
+                        if (assetMatches > 1) break;
                     }
+                    if (assetMatches == 1) usedAssetIdentity = true;
+                    else selected = null;
+                }
+
+                // If V2, the supplemental key, and a unique full asset key cannot resolve the
+                // request, do not substitute a different recipe with a similar fingerprint.
+                if (selected == null && primaryIdentityKnown)
+                {
+                    if (queueOnFailure) QueuePendingServerSelection(player, recipeAssetKey, recipeKey, fallbackRecipeKey, resolvedRecipeKey);
+                    return false;
+                }
+
+                // Tag-based/custom conditions may not serialize identically on both peers.
+                // Their conservative fallback still has to identify one live matching recipe.
+                if (selected == null && !primaryIdentityKnown && !string.IsNullOrWhiteSpace(fallbackRecipeKey))
+                {
+                    int fallbackMatches = 0;
+                    for (int i = 0; i < matchingRecipes.Count; i++)
+                    {
+                        GridRecipe candidate = matchingRecipes[i];
+                        if (!string.Equals(RecipeFallbackIdentity(candidate), fallbackRecipeKey, StringComparison.Ordinal)) continue;
+                        selected = candidate;
+                        fallbackMatches++;
+                        if (fallbackMatches > 1) break;
+                    }
+                    if (fallbackMatches == 1) usedFallbackIdentity = true;
+                    else selected = null;
                 }
 
                 if (selected == null)
                 {
-                    if (queueOnFailure) QueuePendingServerSelection(player, recipeAssetKey, recipeKey, fallbackRecipeKey);
+                    if (queueOnFailure) QueuePendingServerSelection(player, recipeAssetKey, recipeKey, fallbackRecipeKey, resolvedRecipeKey);
                     return false;
                 }
 
@@ -2295,7 +2632,7 @@ namespace HandbookOpt
                 {
                     state.Previous = null;
                     state.ExplicitServerSelection = false;
-                    if (queueOnFailure) QueuePendingServerSelection(player, recipeAssetKey, recipeKey, fallbackRecipeKey);
+                    if (queueOnFailure) QueuePendingServerSelection(player, recipeAssetKey, recipeKey, fallbackRecipeKey, resolvedRecipeKey);
                     return false;
                 }
                 try
@@ -2304,11 +2641,13 @@ namespace HandbookOpt
                         api.Logger.Debug("[HandbookOpt] Selección aplicada por nombre completo de receta {0} para {1}.", selected.Name, player.PlayerName);
                     else if (usedFallbackIdentity)
                         api.Logger.Debug("[HandbookOpt] Selección aplicada mediante identidad alternativa única para {0} ({1}).", player.PlayerName, selected.Name);
+                    else if (usedResolvedIdentity)
+                        api.Logger.Debug("[HandbookOpt] Selección aplicada mediante identidad de pila resuelta para {0} ({1}).", player.PlayerName, selected.Name);
                     else
                         api.Logger.Debug("[HandbookOpt] Aceptada selección de receta alternativa {0} para {1}.", recipeKey, player.PlayerName);
                 }
                 catch { }
-                RemovePendingServerSelection(player, recipeAssetKey, recipeKey, fallbackRecipeKey);
+                RemovePendingServerSelection(player, recipeAssetKey, recipeKey, fallbackRecipeKey, resolvedRecipeKey);
                 return true;
             }
             catch (Exception e)
@@ -2452,6 +2791,86 @@ namespace HandbookOpt
                 outputSlot.MarkDirty();
             }
         }
+
+        public static void Postfix(object __instance, FindMatchingRecipeState __state)
+        {
+            InventoryBase ownerInventory = __instance as InventoryBase;
+            if (ownerInventory?.Api == null || !GridRecipePickerOwnership.IsHandbookOptOwner(ownerInventory.Api)) return;
+
+            // On the dedicated server, do not replicate an empty output update when
+            // FindMatchingRecipe only reconfirmed that no recipe currently matches.
+            // Fill() transfers ingredients slot-by-slot, so these intermediate states are
+            // normal; a delayed no-op empty update can overwrite the client's final prediction.
+            if (!__state.CanInspectOutput || __state.HadOutput) return;
+
+            try
+            {
+                InventoryBase inv = __instance as InventoryBase;
+                if (inv?.Api?.Side != EnumAppSide.Server || inv.Count <= 0) return;
+
+                PropertyInfo matchingRecipe = AccessTools.Property(inv.GetType(), "MatchingRecipe");
+                // Fail closed if the engine's current match state cannot be inspected.
+                if (matchingRecipe == null || matchingRecipe.GetValue(inv) != null) return;
+
+                int outputSlotId = inv.Count - 1;
+                ItemSlot outputSlot = inv[outputSlotId];
+                if (outputSlot == null || outputSlot.Itemstack != null) return;
+
+                FieldInfo dirtySlotsField = FindDirtySlotsField(inv.GetType());
+                if (dirtySlotsField == null || !(dirtySlotsField.GetValue(inv) is ICollection<int> dirtySlots))
+                {
+                    if (Interlocked.Exchange(ref emptyOutputDirtyFixCompatibilityWarningLogged, 1) == 0)
+                    {
+                        try
+                        {
+                            HandbookOptMod.ServerApi?.Logger?.Warning(
+                                "[HandbookOpt] No se pudo acceder a dirtySlots; se conserva la sincronización nativa de la salida.");
+                        }
+                        catch { }
+                    }
+                    return;
+                }
+
+                if (dirtySlots.Remove(outputSlotId)
+                    && Interlocked.Exchange(ref emptyOutputDirtyFixAppliedLogged, 1) == 0)
+                {
+                    try
+                    {
+                        HandbookOptMod.ServerApi?.Logger?.Notification(
+                            "[HandbookOpt] Activada la corrección de sincronización: se omitió una actualización vacía sin cambio real en la salida.");
+                    }
+                    catch { }
+                }
+            }
+            catch (Exception e)
+            {
+                if (Interlocked.Exchange(ref emptyOutputDirtyFixExceptionLogged, 1) == 0)
+                {
+                    try
+                    {
+                        HandbookOptMod.ServerApi?.Logger?.Warning(
+                            "[HandbookOpt] No se pudo revisar una actualización vacía de la salida de crafting; se conserva la sincronización nativa. {0}",
+                            e.ToString());
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        static int emptyOutputDirtyFixExceptionLogged;
+        static int emptyOutputDirtyFixCompatibilityWarningLogged;
+        static int emptyOutputDirtyFixAppliedLogged;
+
+        static FieldInfo FindDirtySlotsField(Type type)
+        {
+            for (Type current = type; current != null; current = current.BaseType)
+            {
+                FieldInfo field = current.GetField("dirtySlots",
+                    BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+                if (field != null) return field;
+            }
+            return null;
+        }
     }
 
     /// <summary>
@@ -2476,6 +2895,7 @@ namespace HandbookOpt
             try
             {
                 ICoreClientAPI api = HandbookOptMod.Capi;
+                if (!GridRecipePickerOwnership.IsHandbookOptOwner(api)) return;
                 IInventory expectedGrid = api?.World?.Player?.InventoryManager?.GetOwnInventory("craftinggrid");
                 if (__instance == null || expectedGrid == null) return;
                 if (!ReferenceEquals(__instance.hoverInv, expectedGrid) || __instance.hoverSlotId != expectedGrid.Count - 1) return;

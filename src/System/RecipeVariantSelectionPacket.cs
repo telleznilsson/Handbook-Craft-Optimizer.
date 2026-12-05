@@ -22,5 +22,10 @@ namespace HandbookOpt
         // Full domain-qualified GridRecipe asset name; server validates it against its live grid.
         [ProtoMember(4)]
         public string RecipeAssetKey;
+
+        // Supplemental resolved-stack fingerprint. The V2 identity remains primary;
+        // this key is checked only against live recipes matching the server grid.
+        [ProtoMember(5)]
+        public string ResolvedRecipeKey;
     }
 }

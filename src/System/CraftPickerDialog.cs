@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text;
 using Cairo;
 using Vintagestory.API.Client;
@@ -9,6 +10,7 @@ using Vintagestory.API.Common;
 using Vintagestory.API.Config;
 using Vintagestory.API.Datastructures;
 using Vintagestory.API.MathTools;
+using Vintagestory.API.Util;
 using Vintagestory.GameContent;
 
 namespace HandbookOpt
@@ -28,6 +30,9 @@ namespace HandbookOpt
         public string SourceDomain;
         // RecipeBase.RequiresTrait identifies recipes restricted by class/traits.
         public string RequiresTrait;
+        // Identity of concrete recipes generated from the same source asset.
+        // Used by Available to collapse tier clones that share the same effective output.
+        public string VariantFamilyKey;
     }
 
     public class CraftCatalog
@@ -44,6 +49,10 @@ namespace HandbookOpt
         static Dictionary<GridRecipe, HashSet<int>> exactIdsByRecipeBuild;
         static Dictionary<int, int> exactIdFrequencyBuild;
         static List<GridRecipe> wildBuild;
+        // Source-asset family index consumed only by RecipeIngredientTooltip sample slides.
+        static Dictionary<string, CompactRecipe> firstRecipeByVariantFamilyBuild;
+        static Dictionary<string, List<CompactRecipe>> variantFamiliesBuild;
+        static HashSet<GridRecipe> registeredVariantFamilyRecipesBuild;
         static int enabled;
         static long listener;
         static ICoreClientAPI capi;
@@ -63,6 +72,9 @@ namespace HandbookOpt
             exactIdsByRecipeBuild = new Dictionary<GridRecipe, HashSet<int>>();
             exactIdFrequencyBuild = new Dictionary<int, int>(4096);
             wildBuild = new List<GridRecipe>();
+            firstRecipeByVariantFamilyBuild = new Dictionary<string, CompactRecipe>(StringComparer.Ordinal);
+            variantFamiliesBuild = new Dictionary<string, List<CompactRecipe>>(StringComparer.Ordinal);
+            registeredVariantFamilyRecipesBuild = new HashSet<GridRecipe>();
             enabled = 0;
             cursor = 0;
             all = world?.GridRecipes;
@@ -248,24 +260,155 @@ namespace HandbookOpt
                 Name = name,
                 Search = (name + " " + (output.Collectible?.Code?.ToShortString() ?? string.Empty) + " " + (recipe.Name?.ToString() ?? string.Empty)).ToLowerInvariant(),
                 SourceDomain = recipe.Name?.Domain?.ToLowerInvariant() ?? string.Empty,
-                RequiresTrait = recipe.RequiresTrait
+                RequiresTrait = recipe.RequiresTrait,
+                VariantFamilyKey = BuildVariantFamilyKey(recipe, output)
             };
-            int index = Recipes.Count;
             Recipes.Add(compact);
+            RegisterVariantFamily(compact);
+        }
 
-            bool any = false;
-            for (int k = 0; k < compact.Wild.Length; k++)
+        sealed class CraftingOutputCallbackCacheEntry
+        {
+            public bool HasCallbackOverride;
+        }
+
+        static readonly ConditionalWeakTable<CollectibleObject, CraftingOutputCallbackCacheEntry>
+            CraftingOutputCallbackCache = new ConditionalWeakTable<CollectibleObject, CraftingOutputCallbackCacheEntry>();
+
+        internal static bool HasCustomCraftingOutputCallback(CollectibleObject collectible)
+        {
+            if (collectible == null) return true;
+            try
             {
-                if (compact.Wild[k]) continue;
-                any = true;
-                if (!ByExactId.TryGetValue(compact.Ids[k], out var li))
-                {
-                    li = new List<int>(4);
-                    ByExactId[compact.Ids[k]] = li;
-                }
-                li.Add(index);
+                return CraftingOutputCallbackCache.GetValue(collectible, InspectCraftingOutputCallback).HasCallbackOverride;
             }
-            if (!any) WildcardOnly.Add(index);
+            catch
+            {
+                // If inspection fails, preserve the recipe instead of assuming its output is static.
+                return true;
+            }
+        }
+
+        static CraftingOutputCallbackCacheEntry InspectCraftingOutputCallback(CollectibleObject collectible)
+        {
+            try
+            {
+                Assembly apiAssembly = typeof(CollectibleObject).Assembly;
+                MethodInfo[] collectibleMethods = collectible.GetType().GetMethods(
+                    BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                for (int i = 0; i < collectibleMethods.Length; i++)
+                {
+                    MethodInfo method = collectibleMethods[i];
+                    if (method == null || !string.Equals(method.Name, "OnCreatedByCrafting", StringComparison.Ordinal)) continue;
+                    if (method.DeclaringType != null && method.DeclaringType.Assembly != apiAssembly)
+                        return new CraftingOutputCallbackCacheEntry { HasCallbackOverride = true };
+                }
+
+                CollectibleBehavior[] behaviors = collectible.CollectibleBehaviors;
+                if (behaviors != null)
+                {
+                    for (int i = 0; i < behaviors.Length; i++)
+                    {
+                        CollectibleBehavior behavior = behaviors[i];
+                        if (behavior == null) continue;
+                        MethodInfo[] behaviorMethods = behavior.GetType().GetMethods(
+                            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                        for (int j = 0; j < behaviorMethods.Length; j++)
+                        {
+                            MethodInfo method = behaviorMethods[j];
+                            if (method == null || !string.Equals(method.Name, "OnCreatedByCrafting", StringComparison.Ordinal)) continue;
+                            if (method.DeclaringType != null && method.DeclaringType.Assembly != apiAssembly)
+                                return new CraftingOutputCallbackCacheEntry { HasCallbackOverride = true };
+                        }
+                    }
+                }
+                return new CraftingOutputCallbackCacheEntry { HasCallbackOverride = false };
+            }
+            catch
+            {
+                return new CraftingOutputCallbackCacheEntry { HasCallbackOverride = true };
+            }
+        }
+
+        static string BuildVariantFamilyKey(GridRecipe recipe, ItemStack resolvedOutput)
+        {
+            // GenerateRecipesForAllIngredientCombinations keeps the source asset Name
+            // while replacing named/advanced wildcard ingredients with concrete tiers.
+            if (recipe?.Name == null) return null;
+            string sourceName;
+            try { sourceName = recipe.Name.ToString(); }
+            catch { return null; }
+            if (string.IsNullOrWhiteSpace(sourceName)) return null;
+
+            var key = new StringBuilder(128);
+            AppendFamilyKeyPart(key, sourceName);
+            AppendFamilyKeyPart(key, recipe.Width.ToString(CultureInfo.InvariantCulture));
+            AppendFamilyKeyPart(key, recipe.Height.ToString(CultureInfo.InvariantCulture));
+            AppendFamilyKeyPart(key, recipe.Shapeless ? "1" : "0");
+            AppendFamilyKeyPart(key, recipe.IngredientPattern ?? string.Empty);
+            AppendFamilyKeyPart(key, recipe.RecipeGroup.ToString(CultureInfo.InvariantCulture));
+            AppendFamilyKeyPart(key, recipe.RequiresTrait ?? string.Empty);
+
+            // Callback-driven output cannot be safely predicted/deduplicated here.
+            if (HasCustomCraftingOutputCallback(resolvedOutput?.Collectible)) return null;
+
+            // Multiple independent attribute sources cannot be represented by one safe family key.
+            var attributeSourceIds = new HashSet<string>(StringComparer.Ordinal);
+            if (!string.IsNullOrWhiteSpace(recipe.CopyAttributesFrom))
+                attributeSourceIds.Add(recipe.CopyAttributesFrom);
+            string[] mergeAttributeIds = recipe.MergeAttributesFrom ?? Array.Empty<string>();
+            for (int i = 0; i < mergeAttributeIds.Length; i++)
+                if (!string.IsNullOrWhiteSpace(mergeAttributeIds[i]))
+                    attributeSourceIds.Add(mergeAttributeIds[i]);
+            if (attributeSourceIds.Count > 1) return null;
+
+            AppendFamilyKeyPart(key, CraftPickerDialog.CanonicalJsonObject(recipe.Attributes));
+            AppendFamilyKeyPart(key, recipe.CopyAttributesFrom ?? string.Empty);
+            AppendFamilyKeyPart(key, mergeAttributeIds.Length.ToString(CultureInfo.InvariantCulture));
+            for (int i = 0; i < mergeAttributeIds.Length; i++)
+                AppendFamilyKeyPart(key, mergeAttributeIds[i] ?? string.Empty);
+            return key.ToString();
+        }
+
+        static void AppendFamilyKeyPart(StringBuilder builder, string value)
+        {
+            value = value ?? string.Empty;
+            builder.Append(value.Length.ToString(CultureInfo.InvariantCulture))
+                .Append(':').Append(value).Append('|');
+        }
+
+        // Keep all engine-generated recipe clones from one source asset together for
+        // the hover tooltip. This index is independent from the Available recipe index.
+        static void RegisterVariantFamily(CompactRecipe compact)
+        {
+            if (compact?.Recipe == null || string.IsNullOrEmpty(compact.VariantFamilyKey)
+                || registeredVariantFamilyRecipesBuild == null
+                || !registeredVariantFamilyRecipesBuild.Add(compact.Recipe))
+                return;
+
+            string key = compact.VariantFamilyKey;
+            if (!firstRecipeByVariantFamilyBuild.TryGetValue(key, out CompactRecipe first))
+            {
+                firstRecipeByVariantFamilyBuild[key] = compact;
+                return;
+            }
+
+            if (!variantFamiliesBuild.TryGetValue(key, out List<CompactRecipe> family))
+            {
+                family = new List<CompactRecipe>(4) { first };
+                variantFamiliesBuild[key] = family;
+            }
+            family.Add(compact);
+        }
+
+        public static List<CompactRecipe> GetVariantFamily(CompactRecipe recipe)
+        {
+            if (recipe == null || string.IsNullOrEmpty(recipe.VariantFamilyKey)
+                || variantFamiliesBuild == null)
+                return null;
+            return variantFamiliesBuild.TryGetValue(recipe.VariantFamilyKey, out List<CompactRecipe> family)
+                ? family
+                : null;
         }
 
         public static int Pack(CollectibleObject c)
@@ -275,8 +418,133 @@ namespace HandbookOpt
             return (cls << 28) | (c.Id & 0x0FFFFFFF);
         }
 
+        static bool IsSafeExactIngredient(CraftingRecipeIngredient ingredient)
+        {
+            if (ingredient == null || ingredient.GetType() != typeof(CraftingRecipeIngredient)
+                || ingredient.MatchingType != EnumRecipeMatchType.Exact)
+                return false;
+
+            CollectibleObject collectible = ingredient.ResolvedItemStack?.Collectible;
+            if (collectible?.Code == null || ingredient.Code == null) return false;
+
+            // Solo usar el collectible resuelto como ancla obligatoria cuando el código
+            // registrado coincide exactamente. Los matchers ambiguos van al respaldo.
+            try
+            {
+                return string.Equals(ingredient.Code.ToString(), collectible.Code.ToString(),
+                    StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
+        static void BuildAvailableCandidateIndex()
+        {
+            ByExactId = new Dictionary<int, List<int>>(4096);
+            WildcardOnly = new List<int>();
+
+            // Una receta segura se indexa por un único ingrediente Exact obligatorio:
+            // el menos frecuente del catálogo. Si el matcher no es inequívoco, la receta
+            // pasa al respaldo completo para no perder resultados de mods.
+            var exactIdsByRecipe = new List<HashSet<int>>(Recipes.Count);
+            var frequency = new Dictionary<int, int>(4096);
+
+            for (int recipeIndex = 0; recipeIndex < Recipes.Count; recipeIndex++)
+            {
+                CompactRecipe compact = Recipes[recipeIndex];
+                GridRecipe source = compact?.Recipe;
+                bool canUseExactAnchor = source != null
+                    && source.GetType() == typeof(GridRecipe)
+                    && compact?.Ings != null
+                    && compact.Ids != null
+                    && compact.Wild != null
+                    && compact.Ings.Length == compact.Ids.Length
+                    && compact.Ings.Length == compact.Wild.Length;
+                var exactIds = new HashSet<int>();
+
+                if (canUseExactAnchor)
+                {
+                    for (int ingredientIndex = 0; ingredientIndex < compact.Ings.Length; ingredientIndex++)
+                    {
+                        CraftingRecipeIngredient ingredient = compact.Ings[ingredientIndex];
+                        if (ingredient == null) continue;
+
+                        if (ingredient.GetType() != typeof(CraftingRecipeIngredient))
+                        {
+                            canUseExactAnchor = false;
+                            break;
+                        }
+                        if (ingredient.MatchingType != EnumRecipeMatchType.Exact) continue;
+                        if (!IsSafeExactIngredient(ingredient))
+                        {
+                            canUseExactAnchor = false;
+                            break;
+                        }
+
+                        int packedId = Pack(ingredient.ResolvedItemStack?.Collectible);
+                        if (packedId == 0)
+                        {
+                            canUseExactAnchor = false;
+                            break;
+                        }
+                        exactIds.Add(packedId);
+                    }
+                }
+
+                if (!canUseExactAnchor || exactIds.Count == 0)
+                {
+                    exactIdsByRecipe.Add(null);
+                    continue;
+                }
+
+                exactIdsByRecipe.Add(exactIds);
+                foreach (int id in exactIds)
+                {
+                    frequency.TryGetValue(id, out int count);
+                    frequency[id] = count + 1;
+                }
+            }
+
+            for (int recipeIndex = 0; recipeIndex < exactIdsByRecipe.Count; recipeIndex++)
+            {
+                HashSet<int> exactIds = exactIdsByRecipe[recipeIndex];
+                if (exactIds == null || exactIds.Count == 0)
+                {
+                    WildcardOnly.Add(recipeIndex);
+                    continue;
+                }
+
+                int primaryId = 0;
+                int lowestFrequency = int.MaxValue;
+                foreach (int id in exactIds)
+                {
+                    int candidateFrequency = frequency.TryGetValue(id, out int count)
+                        ? count : int.MaxValue;
+                    if (candidateFrequency < lowestFrequency
+                        || (candidateFrequency == lowestFrequency && (primaryId == 0 || id < primaryId)))
+                    {
+                        lowestFrequency = candidateFrequency;
+                        primaryId = id;
+                    }
+                }
+
+                if (primaryId == 0)
+                {
+                    WildcardOnly.Add(recipeIndex);
+                    continue;
+                }
+
+                if (!ByExactId.TryGetValue(primaryId, out List<int> bucket))
+                {
+                    bucket = new List<int>(4);
+                    ByExactId[primaryId] = bucket;
+                }
+                bucket.Add(recipeIndex);
+            }
+        }
+
         static void Publish()
         {
+            BuildAvailableCandidateIndex();
             // Índice primario: cada receta se guarda en el bucket del ingrediente exacto
             // que aparece en menos recetas. Esto evita que materiales comunes como tablones
             // hagan candidatos a todas las recetas que también exigen otro material ausente.
@@ -348,6 +616,13 @@ namespace HandbookOpt
             public string InputKey;
             public readonly List<int> RecipeIndexes = new List<int>(2);
             public readonly Dictionary<int, int> TimesByRecipe = new Dictionary<int, int>();
+            // Attribute-copy recipes can share one collectible while their real input stacks
+            // produce different effective outputs (wood type / crate lid state). Keep the
+            // selected input and preview per recipe so ALT stays inside one concrete family.
+            public readonly Dictionary<int, ItemStack> AttributeInputStacksByRecipe = new Dictionary<int, ItemStack>();
+            public readonly Dictionary<int, int> AttributeInputAvailableCountsByRecipe = new Dictionary<int, int>();
+            public readonly Dictionary<int, int> AttributeInputIndexesByRecipe = new Dictionary<int, int>();
+            public readonly Dictionary<int, ItemStack> AttributeOutputPreviews = new Dictionary<int, ItemStack>();
             public int ActiveVariantIndex;
             public long NextSlideAt;
             public long RemainingWhenPaused;
@@ -505,9 +780,12 @@ namespace HandbookOpt
             // Profundidad del fondo del tooltip (sin cambios respecto a la versión anterior).
             const float TooltipBackgroundZ = 1000f;
             const int MaxSampleCacheEntries = 128;
-            // Evita recorrer decenas de miles de objetos en el hilo de render si una receta
-            // solo define etiquetas y no tiene code. Los casos con code usan SearchItems/Blocks.
-            const int MaxTagCollectiblesToInspect = 12000;
+            const int MaxVariantFamilySlideCacheEntries = 128;
+            // Las recetas basadas solo en tags comienzan con un bloque pequeño y
+            // completan la búsqueda sin recorrer todo el registro en un único frame.
+            const int InitialTagCollectiblesToInspect = 400;
+            const int TagCollectiblesPerScan = 400;
+            const long TagCollectibleScanIntervalMs = 16;
 
             sealed class TooltipRow
             {
@@ -526,28 +804,51 @@ namespace HandbookOpt
                 public bool IsPattern;
                 public bool ReusableTool;
                 public bool HasIcon;
+                public bool HasChangingSamples;
             }
 
             sealed class IngredientDisplayEntry
             {
                 public CraftingRecipeIngredient Ingredient;
                 public int TotalQuantity;
+                public readonly List<int> Slots = new List<int>(2);
+            }
+
+            sealed class TagSampleSearchState
+            {
+                public string CacheKey;
+                public CraftingRecipeIngredient Ingredient;
+                public IList<Item> Items;
+                public IList<Block> Blocks;
+                public List<ItemStack> Results;
+                public HashSet<string> SeenCodes;
+                public int NextIndex;
             }
 
             readonly ICoreClientAPI client;
+            readonly Func<Dictionary<int, int>> ownedCountsProvider;
+            readonly System.Func<CompactRecipe, Dictionary<int, int>, int> possibleBatchesProvider;
             LoadedTexture texture;
             readonly List<TooltipRow> rows = new List<TooltipRow>(MaxVisibleIngredientRows);
             readonly Dictionary<string, List<ItemStack>> sampleCache = new Dictionary<string, List<ItemStack>>(StringComparer.Ordinal);
             readonly Queue<string> sampleCacheOrder = new Queue<string>();
+            readonly Dictionary<CompactRecipe, List<CompactRecipe>> variantFamilySlideCache = new Dictionary<CompactRecipe, List<CompactRecipe>>();
+            readonly Queue<CompactRecipe> variantFamilySlideCacheOrder = new Queue<CompactRecipe>();
+            readonly Dictionary<string, TagSampleSearchState> pendingTagSampleSearches = new Dictionary<string, TagSampleSearchState>(StringComparer.Ordinal);
             IWorldAccessor sampleCacheWorld;
+            long nextTagSampleScanAtMs;
             CompactRecipe recipe;
+            ItemStack displayOutput;
             int recipeIndex = -1;
             bool craftable;
             bool visible;
             bool composed;
             bool hasVariantSlides;
+            bool availabilityResolved;
+            bool availabilityRefreshPending;
             Dictionary<int, int> ownedCounts = new Dictionary<int, int>();
             int possibleBatches;
+            int? displayBatchCountOverride;
             long hoverStartedAtMs;
             int currentSlideStep = -1;
             int textureWidth;
@@ -558,28 +859,38 @@ namespace HandbookOpt
             int padding;
             int detailTextX;
 
-            public RecipeIngredientTooltip(ICoreClientAPI capi)
+            public RecipeIngredientTooltip(ICoreClientAPI capi,
+                Func<Dictionary<int, int>> ownedCountsProvider,
+                System.Func<CompactRecipe, Dictionary<int, int>, int> possibleBatchesProvider)
                 : base(capi, ElementBounds.Fixed(0, 0, 1, 1))
             {
                 client = capi;
+                this.ownedCountsProvider = ownedCountsProvider;
+                this.possibleBatchesProvider = possibleBatchesProvider;
                 texture = new LoadedTexture(capi);
             }
 
             public void SetRecipe(CompactRecipe nextRecipe, int nextRecipeIndex, bool canCraft,
-                Dictionary<int, int> availableItems, int batchesAvailable)
+                ItemStack nextDisplayOutput = null, int? availableBatchCountOverride = null)
             {
-                bool countsUnchanged = DictionariesEqual(ownedCounts, availableItems);
+                ItemStack resolvedDisplayOutput = nextDisplayOutput?.Clone() ?? nextRecipe?.Output?.Clone();
+                // OnSlotOver puede llamarse en cada frame mientras el cursor permanece
+                // encima del mosaico. No reiniciar el temporizador ni recalcular datos
+                // si la receta y su resultado dinámico visible siguen siendo los mismos.
                 if (visible && ReferenceEquals(recipe, nextRecipe) && recipeIndex == nextRecipeIndex
-                    && craftable == canCraft && possibleBatches == batchesAvailable && countsUnchanged)
+                    && craftable == canCraft && displayBatchCountOverride == availableBatchCountOverride
+                    && SameTooltipOutput(displayOutput, resolvedDisplayOutput))
                     return;
 
                 recipe = nextRecipe;
+                displayOutput = resolvedDisplayOutput;
+                displayBatchCountOverride = availableBatchCountOverride;
                 recipeIndex = nextRecipeIndex;
                 craftable = canCraft;
-                possibleBatches = Math.Max(0, batchesAvailable);
-                ownedCounts = availableItems != null
-                    ? new Dictionary<int, int>(availableItems)
-                    : new Dictionary<int, int>();
+                possibleBatches = 0;
+                ownedCounts = new Dictionary<int, int>();
+                availabilityResolved = false;
+                availabilityRefreshPending = false;
                 visible = nextRecipe != null;
                 composed = false;
                 hasVariantSlides = false;
@@ -588,15 +899,34 @@ namespace HandbookOpt
                 hoverStartedAtMs = Environment.TickCount64;
             }
 
-            static bool DictionariesEqual(Dictionary<int, int> left, Dictionary<int, int> right)
+            public void InvalidateAvailability()
             {
-                if (ReferenceEquals(left, right)) return true;
-                if (left == null || right == null || left.Count != right.Count) return false;
-                foreach (var entry in left)
+                if (!visible || recipe == null) return;
+
+                // No esconder ni reiniciar el tooltip cuando cambia el inventario.
+                // La información se refresca en el siguiente render manteniendo visible
+                // la última textura válida y el tiempo actual de las diapositivas.
+                availabilityResolved = false;
+                ownedCounts = new Dictionary<int, int>();
+                possibleBatches = 0;
+                if (composed) availabilityRefreshPending = true;
+            }
+
+            void ResolveAvailability()
+            {
+                if (availabilityResolved) return;
+                try { ownedCounts = ownedCountsProvider?.Invoke() ?? new Dictionary<int, int>(); }
+                catch { ownedCounts = new Dictionary<int, int>(); }
+                if (displayBatchCountOverride.HasValue)
                 {
-                    if (!right.TryGetValue(entry.Key, out int value) || value != entry.Value) return false;
+                    possibleBatches = Math.Max(0, displayBatchCountOverride.Value);
                 }
-                return true;
+                else
+                {
+                    try { possibleBatches = Math.Max(0, possibleBatchesProvider?.Invoke(recipe, ownedCounts) ?? 0); }
+                    catch { possibleBatches = 0; }
+                }
+                availabilityResolved = true;
             }
 
             public void Clear()
@@ -607,6 +937,12 @@ namespace HandbookOpt
                 recipeIndex = -1;
                 composed = false;
                 hasVariantSlides = false;
+                availabilityResolved = false;
+                availabilityRefreshPending = false;
+                ownedCounts = new Dictionary<int, int>();
+                possibleBatches = 0;
+                displayBatchCountOverride = null;
+                displayOutput = null;
                 currentSlideStep = -1;
                 rows.Clear();
             }
@@ -615,6 +951,10 @@ namespace HandbookOpt
             {
                 sampleCache.Clear();
                 sampleCacheOrder.Clear();
+                variantFamilySlideCache.Clear();
+                variantFamilySlideCacheOrder.Clear();
+                pendingTagSampleSearches.Clear();
+                nextTagSampleScanAtMs = 0;
                 sampleCacheWorld = null;
             }
 
@@ -628,6 +968,10 @@ namespace HandbookOpt
                     if (elapsed < HoverDelayMs) return;
                     try
                     {
+                        // No contar el inventario ni simular tandas en cada movimiento
+                        // del cursor. Solo hacerlo cuando el hover supera HoverDelayMs y
+                        // realmente vamos a mostrar el tooltip.
+                        ResolveAvailability();
                         BuildRows();
                         currentSlideStep = 0;
                         UpdateRowsForSlide(currentSlideStep);
@@ -640,6 +984,33 @@ namespace HandbookOpt
                         rows.Clear();
                         composed = true;
                         return;
+                    }
+                }
+                else if (availabilityRefreshPending)
+                {
+                    // Actualizar cantidades y filas sin retirar el popup de pantalla ni
+                    // reiniciar el reloj de diapositivas. Si una receta de mod falla al
+                    // describir una muestra, se conserva la composición anterior.
+                    var previousRows = new List<TooltipRow>(rows);
+                    bool previousHasVariantSlides = hasVariantSlides;
+                    int previousSlideStep = currentSlideStep;
+                    try
+                    {
+                        ResolveAvailability();
+                        BuildRows();
+                        if (currentSlideStep < 0) currentSlideStep = 0;
+                        UpdateRowsForSlide(currentSlideStep);
+                        ComposeTooltipTexture();
+                        composed = true;
+                        availabilityRefreshPending = false;
+                    }
+                    catch
+                    {
+                        rows.Clear();
+                        rows.AddRange(previousRows);
+                        hasVariantSlides = previousHasVariantSlides;
+                        currentSlideStep = previousSlideStep;
+                        availabilityRefreshPending = false;
                     }
                 }
                 else if (hasVariantSlides)
@@ -658,6 +1029,23 @@ namespace HandbookOpt
                             // Conserva la última composición válida ante una variante anómala de un mod.
                         }
                     }
+                }
+
+                // Los ingredientes definidos solo por tags pueden tener variantes muy
+                // por debajo del límite inicial de objetos inspeccionados. Completar esa
+                // búsqueda en pequeños bloques evita un escaneo largo en un único frame.
+                if (composed && pendingTagSampleSearches.Count > 0)
+                {
+                    try
+                    {
+                        if (AdvancePendingTagSampleSearches())
+                        {
+                            if (currentSlideStep < 0) currentSlideStep = 0;
+                            UpdateRowsForSlide(currentSlideStep);
+                            ComposeTooltipTexture();
+                        }
+                    }
+                    catch { /* una búsqueda extendida nunca debe interrumpir el popup */ }
                 }
 
                 if (texture == null || texture.TextureId <= 0 || textureWidth <= 0 || textureHeight <= 0) return;
@@ -698,8 +1086,15 @@ namespace HandbookOpt
                     double iconY = y + rowTop + i * rowHeight + (rowHeight - iconSize) / 2.0;
                     try
                     {
+                        float fitted = iconSize;
+                        CollectibleObject iconCollectible = row.Slot.Itemstack?.Collectible;
+                        if (iconCollectible != null)
+                        {
+                            HandbookRenderMode mode = HandbookRenderModes.GetValue(iconCollectible, InspectHandbookRenderMode);
+                            if (mode.Custom && mode.ExcessScale > 1f) fitted = iconSize / mode.ExcessScale;
+                        }
                         client.Render.RenderItemstackToGui(row.Slot, iconX + iconSize * 0.5, iconY + iconSize * 0.5,
-                            iconZ, iconSize, ColorUtil.WhiteArgb, true, false, false);
+                            iconZ, fitted, ColorUtil.WhiteArgb, true, false, false);
                     }
                     catch { /* una pila sin modelo válido no debe ocultar el resto del tooltip */ }
                 }
@@ -713,6 +1108,7 @@ namespace HandbookOpt
                 var ingredients = recipe?.Ings ?? Array.Empty<CraftingRecipeIngredient>();
                 var groupedIngredients = new List<IngredientDisplayEntry>(ingredients.Length);
                 var groupedIndices = new Dictionary<string, int>(StringComparer.Ordinal);
+                List<CompactRecipe> familySlides = BuildVariantFamilySlides(recipe);
 
                 // Agrupamos primero toda la receta, antes de aplicar el límite visual de filas.
                 // Así, por ejemplo, siete palos en ranuras separadas pasan a una fila ×7.
@@ -725,21 +1121,27 @@ namespace HandbookOpt
 
                     int quantity = ingredient.Quantity > 0 ? ingredient.Quantity : 1;
                     string groupKey = IngredientDisplayGroupingKey(ingredient);
+                    int physicalSlot = recipe?.Slots != null && i < recipe.Slots.Length
+                        ? recipe.Slots[i]
+                        : -1;
                     if (groupKey != null && groupedIndices.TryGetValue(groupKey, out int existingIndex))
                     {
                         IngredientDisplayEntry existing = groupedIngredients[existingIndex];
                         existing.TotalQuantity = existing.TotalQuantity > int.MaxValue - quantity
                             ? int.MaxValue
                             : existing.TotalQuantity + quantity;
+                        if (physicalSlot >= 0) existing.Slots.Add(physicalSlot);
                         continue;
                     }
 
                     if (groupKey != null) groupedIndices[groupKey] = groupedIngredients.Count;
-                    groupedIngredients.Add(new IngredientDisplayEntry
+                    var displayEntry = new IngredientDisplayEntry
                     {
                         Ingredient = ingredient,
                         TotalQuantity = quantity
-                    });
+                    };
+                    if (physicalSlot >= 0) displayEntry.Slots.Add(physicalSlot);
+                    groupedIngredients.Add(displayEntry);
                 }
 
                 bool showExactAvailability = CanShowExactAvailability(groupedIngredients);
@@ -752,7 +1154,8 @@ namespace HandbookOpt
                 {
                     IngredientDisplayEntry entry = groupedIngredients[i];
                     CraftingRecipeIngredient ingredient = entry.Ingredient;
-                    bool isPattern = ingredient.MatchingType != EnumRecipeMatchType.Exact;
+                    bool isPattern = ingredient.MatchingType != EnumRecipeMatchType.Exact
+                        || HasWildcardIngredientCode(ingredient);
                     try
                     {
                         // En 1.22 algunas recetas se definen solo con tags y no tienen Code.
@@ -760,8 +1163,14 @@ namespace HandbookOpt
                     }
                     catch { }
 
-                    var samples = ResolveSampleStacks(ingredient);
-                    if (samples.Count > 1) hasVariantSlides = true;
+                    // Prefer sibling recipes generated by Vintage Story itself. This
+                    // recovers the concrete tiers after named/advanced wildcards have
+                    // already been expanded to Exact ingredients, and keeps linked slots
+                    // on the same real combination instead of mixing independent samples.
+                    var samples = ResolveFamilySampleStacks(entry, familySlides)
+                        ?? ResolveSampleStacks(ingredient);
+                    bool hasChangingSamples = HasDistinctSampleCollectibles(samples);
+                    if (hasChangingSamples) hasVariantSlides = true;
 
                     int ownedCount = 0;
                     bool showAvailability = showExactAvailability;
@@ -786,6 +1195,7 @@ namespace HandbookOpt
                         ShowAvailability = showAvailability,
                         IsPattern = isPattern,
                         ReusableTool = !ingredient.Consume,
+                        HasChangingSamples = hasChangingSamples,
                         MainText = string.Empty,
                         SecondaryText = string.Empty,
                         QuantityText = string.Empty,
@@ -878,8 +1288,9 @@ namespace HandbookOpt
                     List<ItemStack> samples = row.Samples;
                     int selected = samples != null && samples.Count > 1 ? slideStep % samples.Count : 0;
                     row.SampleIndex = selected;
+                    if (row.HasChangingSamples && samples != null && samples.Count > 1)
+                        hasVariantSlides = true;
                     ItemStack sample = samples != null && samples.Count > 0 ? samples[selected] : null;
-                    if (samples != null && samples.Count > 1) hasVariantSlides = true;
 
                     row.Slot = null;
                     row.HasIcon = false;
@@ -887,7 +1298,8 @@ namespace HandbookOpt
                     {
                         try
                         {
-                            row.Slot = new DummySlot(sample.Clone());
+                            ItemStack iconStack = EnsureRenderedVariantTypes(sample) ?? sample;
+                            row.Slot = new DummySlot(iconStack.Clone());
                             row.HasIcon = row.Slot != null;
                         }
                         catch { row.Slot = null; }
@@ -932,7 +1344,7 @@ namespace HandbookOpt
                     {
                         notes.Add(HandbookOptLang.Get("hover-tooltip-reusable-tool"));
                     }
-                    if (samples != null && samples.Count > 1)
+                    if (row.HasChangingSamples && samples != null && samples.Count > 1)
                     {
                         notes.Add(HandbookOptLang.Get("hover-tooltip-variant-slide", selected + 1, samples.Count));
                     }
@@ -950,6 +1362,275 @@ namespace HandbookOpt
                     }
                     row.SecondaryText = FitText(string.Join(" · ", notes), 86);
                 }
+            }
+
+            List<CompactRecipe> BuildVariantFamilySlides(CompactRecipe selectedRecipe)
+            {
+                if (selectedRecipe == null) return null;
+                if (variantFamilySlideCache.TryGetValue(selectedRecipe, out List<CompactRecipe> cached))
+                    return cached;
+
+                List<CompactRecipe> built = BuildVariantFamilySlidesUncached(selectedRecipe);
+                if (!variantFamilySlideCache.ContainsKey(selectedRecipe))
+                    variantFamilySlideCacheOrder.Enqueue(selectedRecipe);
+                variantFamilySlideCache[selectedRecipe] = built;
+                while (variantFamilySlideCache.Count > MaxVariantFamilySlideCacheEntries
+                    && variantFamilySlideCacheOrder.Count > 0)
+                {
+                    CompactRecipe oldest = variantFamilySlideCacheOrder.Dequeue();
+                    variantFamilySlideCache.Remove(oldest);
+                }
+                return built;
+            }
+
+            List<CompactRecipe> BuildVariantFamilySlidesUncached(CompactRecipe selectedRecipe)
+            {
+                List<CompactRecipe> sourceFamily = CraftCatalog.GetVariantFamily(selectedRecipe);
+                if (sourceFamily == null || sourceFamily.Count < 2) return null;
+
+                // Build a list of unique, real engine-generated combinations. Do not
+                // simply take the first 16: a large Cartesian expansion may put one
+                // ingredient's tiers near the end of the family and hide them forever.
+                var candidates = new List<CompactRecipe>(Math.Min(sourceFamily.Count, 128));
+                var seenInputs = new HashSet<string>(StringComparer.Ordinal);
+
+                // The recipe currently under the cursor is always slide zero.
+                if (!AddFamilySlide(selectedRecipe, candidates, seenInputs)) return null;
+                for (int i = 0; i < sourceFamily.Count; i++)
+                {
+                    CompactRecipe candidate = sourceFamily[i];
+                    if (ReferenceEquals(candidate, selectedRecipe)) continue;
+                    AddFamilySlide(candidate, candidates, seenInputs);
+                }
+
+                if (candidates.Count < 2) return null;
+
+                // Pick actual sibling recipes greedily by how many previously unseen
+                // ingredient values they add across the physical grid slots. This makes
+                // the carousel cover all available metal/nail/tool tiers with at most
+                // MaxSampleVariants slides, while every slide remains a valid recipe
+                // combination generated by Vintage Story (no synthetic mix-and-match).
+                var result = new List<CompactRecipe>(Math.Min(MaxSampleVariants, candidates.Count));
+                var selected = new HashSet<CompactRecipe>();
+                var coveredBySlot = new Dictionary<int, HashSet<string>>();
+                result.Add(candidates[0]);
+                selected.Add(candidates[0]);
+                AddFamilySlotValues(candidates[0], candidates[0], coveredBySlot);
+
+                while (result.Count < MaxSampleVariants)
+                {
+                    CompactRecipe bestCandidate = null;
+                    int bestScore = 0;
+
+                    for (int i = 1; i < candidates.Count; i++)
+                    {
+                        CompactRecipe candidate = candidates[i];
+                        if (selected.Contains(candidate)) continue;
+
+                        int score = CountNewFamilySlotValues(candidate, candidates[0], coveredBySlot);
+                        if (score > bestScore)
+                        {
+                            bestScore = score;
+                            bestCandidate = candidate;
+                        }
+                    }
+
+                    // The remaining siblings either produce another output from the
+                    // same inputs or add no new ingredient sample to the tooltip.
+                    if (bestCandidate == null || bestScore <= 0) break;
+
+                    result.Add(bestCandidate);
+                    selected.Add(bestCandidate);
+                    AddFamilySlotValues(bestCandidate, candidates[0], coveredBySlot);
+                }
+
+                return result.Count > 1 ? result : null;
+            }
+
+            static bool AddFamilySlide(CompactRecipe candidate, List<CompactRecipe> result,
+                HashSet<string> seenInputs)
+            {
+                if (candidate?.Recipe == null || candidate.Ings == null || candidate.Slots == null
+                    || candidate.Ings.Length == 0 || candidate.Ings.Length != candidate.Slots.Length)
+                    return false;
+
+                string signature = BuildFamilyInputSignature(candidate);
+                // When a custom/tag condition cannot be expressed safely, retain the
+                // concrete engine-generated entry rather than merging it by approximation.
+                if (signature != null && !seenInputs.Add(signature)) return false;
+                result.Add(candidate);
+                return true;
+            }
+
+            static int CountNewFamilySlotValues(CompactRecipe candidate, CompactRecipe layoutRecipe,
+                Dictionary<int, HashSet<string>> coveredBySlot)
+            {
+                if (candidate?.Slots == null || candidate.Ings == null || layoutRecipe?.Slots == null)
+                    return 0;
+
+                int score = 0;
+                for (int i = 0; i < layoutRecipe.Slots.Length; i++)
+                {
+                    int slot = layoutRecipe.Slots[i];
+                    CraftingRecipeIngredient ingredient = FindIngredientAtSlot(candidate, slot);
+                    string value = FamilySlotValue(ingredient);
+                    if (value == null) continue;
+                    if (!coveredBySlot.TryGetValue(slot, out HashSet<string> seen) || !seen.Contains(value))
+                        score++;
+                }
+                return score;
+            }
+
+            static void AddFamilySlotValues(CompactRecipe candidate, CompactRecipe layoutRecipe,
+                Dictionary<int, HashSet<string>> coveredBySlot)
+            {
+                if (candidate?.Slots == null || candidate.Ings == null || layoutRecipe?.Slots == null)
+                    return;
+
+                for (int i = 0; i < layoutRecipe.Slots.Length; i++)
+                {
+                    int slot = layoutRecipe.Slots[i];
+                    CraftingRecipeIngredient ingredient = FindIngredientAtSlot(candidate, slot);
+                    string value = FamilySlotValue(ingredient);
+                    if (value == null) continue;
+                    if (!coveredBySlot.TryGetValue(slot, out HashSet<string> seen))
+                    {
+                        seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        coveredBySlot[slot] = seen;
+                    }
+                    seen.Add(value);
+                }
+            }
+
+            static string FamilySlotValue(CraftingRecipeIngredient ingredient)
+            {
+                CollectibleObject collectible = ingredient?.ResolvedItemStack?.Collectible;
+                string code = collectible?.Code?.ToString();
+                if (string.IsNullOrWhiteSpace(code)) return null;
+                return ((int)ingredient.Type).ToString(CultureInfo.InvariantCulture) + "|" + code;
+            }
+
+            static string BuildFamilyInputSignature(CompactRecipe candidate)
+            {
+                try
+                {
+                    var fields = new List<string>(candidate.Ings.Length);
+                    for (int i = 0; i < candidate.Ings.Length; i++)
+                    {
+                        CraftingRecipeIngredient ingredient = candidate.Ings[i];
+                        if (ingredient == null) return null;
+                        if (ingredient.GetType() != typeof(CraftingRecipeIngredient)) return null;
+                        if (!ingredient.Tags.IsEmpty) return null;
+
+                        string code = ingredient.MatchingType == EnumRecipeMatchType.Exact
+                            ? ingredient.ResolvedItemStack?.Collectible?.Code?.ToString() ?? ingredient.Code?.ToString() ?? string.Empty
+                            : ingredient.Code?.ToString() ?? ingredient.ResolvedItemStack?.Collectible?.Code?.ToString() ?? string.Empty;
+                        if (string.IsNullOrWhiteSpace(code)) return null;
+
+                        var part = new StringBuilder(128);
+                        if (!candidate.Recipe.Shapeless)
+                            CraftPickerDialog.AppendVariantKeyField(part, candidate.Slots[i].ToString(CultureInfo.InvariantCulture));
+                        CraftPickerDialog.AppendVariantKeyField(part, ((int)ingredient.Type).ToString(CultureInfo.InvariantCulture));
+                        CraftPickerDialog.AppendVariantKeyField(part, ((int)ingredient.MatchingType).ToString(CultureInfo.InvariantCulture));
+                        CraftPickerDialog.AppendVariantKeyField(part, code);
+                        CraftPickerDialog.AppendVariantKeyField(part, (ingredient.Quantity > 0 ? ingredient.Quantity : 1).ToString(CultureInfo.InvariantCulture));
+                        CraftPickerDialog.AppendVariantKeyField(part,
+                            ingredient.MatchingType == EnumRecipeMatchType.Exact ? string.Empty : ingredient.Name ?? string.Empty);
+                        var allowedVariants = ingredient.MatchingType == EnumRecipeMatchType.Exact
+                            ? new List<string>()
+                            : new List<string>(ingredient.AllowedVariants ?? Array.Empty<string>());
+                        var skippedVariants = ingredient.MatchingType == EnumRecipeMatchType.Exact
+                            ? new List<string>()
+                            : new List<string>(ingredient.SkipVariants ?? Array.Empty<string>());
+                        allowedVariants.Sort(StringComparer.Ordinal);
+                        skippedVariants.Sort(StringComparer.Ordinal);
+                        CraftPickerDialog.AppendVariantKeyField(part, string.Join("\u001f", allowedVariants));
+                        CraftPickerDialog.AppendVariantKeyField(part, string.Join("\u001f", skippedVariants));
+                        CraftPickerDialog.AppendVariantKeyField(part, CraftPickerDialog.CanonicalJsonObject(ingredient.Attributes));
+                        fields.Add(part.ToString());
+                    }
+
+                    if (candidate.Recipe.Shapeless) fields.Sort(StringComparer.Ordinal);
+                    var signature = new StringBuilder(256);
+                    CraftPickerDialog.AppendVariantKeyField(signature, candidate.Recipe.Shapeless ? "shapeless" : "shaped");
+                    CraftPickerDialog.AppendVariantKeyField(signature, candidate.RequiresTrait ?? string.Empty);
+                    for (int i = 0; i < fields.Count; i++) CraftPickerDialog.AppendVariantKeyField(signature, fields[i]);
+                    return signature.ToString();
+                }
+                catch { return null; }
+            }
+
+            List<ItemStack> ResolveFamilySampleStacks(IngredientDisplayEntry entry,
+                List<CompactRecipe> familySlides)
+            {
+                if (entry?.Slots == null || entry.Slots.Count == 0
+                    || familySlides == null || familySlides.Count < 2)
+                    return null;
+
+                var samples = new List<ItemStack>(familySlides.Count);
+                var distinctCodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                int representativeSlot = entry.Slots[0];
+
+                for (int familyIndex = 0; familyIndex < familySlides.Count; familyIndex++)
+                {
+                    CompactRecipe familyRecipe = familySlides[familyIndex];
+                    CraftingRecipeIngredient representative = FindIngredientAtSlot(familyRecipe, representativeSlot);
+                    if (representative?.ResolvedItemStack?.Collectible == null
+                        || representative.MatchingType != EnumRecipeMatchType.Exact)
+                        return null;
+
+                    ItemStack representativeStack = representative.ResolvedItemStack;
+                    string representativeCode = representativeStack.Collectible.Code?.ToString() ?? string.Empty;
+                    if (string.IsNullOrWhiteSpace(representativeCode)) return null;
+
+                    // Grouped duplicate cells (e.g. two identical nails) must remain the
+                    // same ingredient in every sibling. If a sibling differs, decline the
+                    // family shortcut and let the ordinary ingredient matcher handle it.
+                    for (int slotIndex = 1; slotIndex < entry.Slots.Count; slotIndex++)
+                    {
+                        CraftingRecipeIngredient grouped = FindIngredientAtSlot(familyRecipe, entry.Slots[slotIndex]);
+                        string groupedCode = grouped?.ResolvedItemStack?.Collectible?.Code?.ToString() ?? string.Empty;
+                        if (grouped == null || grouped.MatchingType != EnumRecipeMatchType.Exact
+                            || !string.Equals(representativeCode, groupedCode, StringComparison.OrdinalIgnoreCase))
+                            return null;
+                    }
+
+                    try
+                    {
+                        ItemStack clone = representativeStack.Clone();
+                        clone.StackSize = 1;
+                        samples.Add(clone);
+                        distinctCodes.Add(representativeCode);
+                    }
+                    catch { return null; }
+                }
+
+                // A family can also have output-only variants. Those do not make the
+                // ingredient sample carousel useful, so fall back to the normal matcher.
+                return distinctCodes.Count > 1 ? samples : null;
+            }
+
+            static CraftingRecipeIngredient FindIngredientAtSlot(CompactRecipe recipe, int slot)
+            {
+                if (recipe?.Slots == null || recipe.Ings == null || recipe.Slots.Length != recipe.Ings.Length)
+                    return null;
+                for (int i = 0; i < recipe.Slots.Length; i++)
+                {
+                    if (recipe.Slots[i] == slot) return recipe.Ings[i];
+                }
+                return null;
+            }
+
+            static bool HasDistinctSampleCollectibles(List<ItemStack> samples)
+            {
+                if (samples == null || samples.Count < 2) return false;
+                string first = samples[0]?.Collectible?.Code?.ToString() ?? string.Empty;
+                for (int i = 1; i < samples.Count; i++)
+                {
+                    string next = samples[i]?.Collectible?.Code?.ToString() ?? string.Empty;
+                    if (!string.Equals(first, next, StringComparison.OrdinalIgnoreCase)) return true;
+                }
+                return false;
             }
 
             List<ItemStack> ResolveSampleStacks(CraftingRecipeIngredient ingredient)
@@ -980,7 +1661,8 @@ namespace HandbookOpt
 
                 AssetLocation code = null;
                 try { code = ingredient.Code; } catch { }
-                if (code != null && (ingredient.MatchingType != EnumRecipeMatchType.Exact || result.Count == 0))
+                if (code != null && (ingredient.MatchingType != EnumRecipeMatchType.Exact
+                    || result.Count == 0 || HasWildcardIngredientCode(code)))
                 {
                     try
                     {
@@ -1014,9 +1696,11 @@ namespace HandbookOpt
                     catch { /* una receta externa puede tener un patrón no compatible con SearchItems/Blocks */ }
                 }
 
-                // Respaldo acotado para recetas basadas en tags sin code y para ciertos
+                // Respaldo para recetas basadas en tags sin code y para ciertos
                 // patrones de mods que SearchItems/Blocks no haya podido resolver.
-                // Solo se ejecuta si aún no encontramos una muestra visual.
+                // La primera parte se busca ahora; el resto continúa en bloques pequeños
+                // mientras el popup permanezca visible.
+                TagSampleSearchState pendingTagSearch = null;
                 bool hasTagCondition = false;
                 try { hasTagCondition = !ingredient.Tags.IsEmpty; } catch { }
                 if ((code == null || result.Count == 0) &&
@@ -1025,16 +1709,39 @@ namespace HandbookOpt
                 {
                     try
                     {
-                        var collectibles = client.World.Collectibles;
-                        if (collectibles != null)
+                        IList<Item> itemCollectibles = ingredient.Type == EnumItemClass.Item
+                            ? client.World.Items
+                            : null;
+                        IList<Block> blockCollectibles = ingredient.Type == EnumItemClass.Block
+                            ? client.World.Blocks
+                            : null;
+                        int collectibleCount = itemCollectibles != null
+                            ? itemCollectibles.Count
+                            : blockCollectibles?.Count ?? 0;
+                        if (collectibleCount > 0)
                         {
-                            for (int i = 0; i < collectibles.Count && i < MaxTagCollectiblesToInspect && result.Count < MaxSampleVariants; i++)
+                            int initialLimit = Math.Min(collectibleCount, InitialTagCollectiblesToInspect);
+                            for (int i = 0; i < initialLimit && result.Count < MaxSampleVariants; i++)
                             {
-                                CollectibleObject collectible = collectibles[i];
-                                if (collectible == null) continue;
-                                if (ingredient.Type == EnumItemClass.Block && !(collectible is Block)) continue;
-                                if (ingredient.Type == EnumItemClass.Item && !(collectible is Item)) continue;
+                                CollectibleObject collectible = itemCollectibles != null
+                                    ? itemCollectibles[i]
+                                    : (CollectibleObject)blockCollectibles[i];
+                                if (collectible == null || collectible.IsMissing) continue;
                                 TryAddCandidate(result, seenCodes, ingredient, new ItemStack(collectible), false);
+                            }
+
+                            if (initialLimit < collectibleCount && result.Count < MaxSampleVariants)
+                            {
+                                pendingTagSearch = new TagSampleSearchState
+                                {
+                                    CacheKey = key,
+                                    Ingredient = ingredient,
+                                    Items = itemCollectibles,
+                                    Blocks = blockCollectibles,
+                                    Results = result,
+                                    SeenCodes = seenCodes,
+                                    NextIndex = initialLimit
+                                };
                             }
                         }
                     }
@@ -1049,6 +1756,8 @@ namespace HandbookOpt
                     {
                         resolved.StackSize = 1;
                         result.Add(resolved.Clone());
+                        string resolvedCode = resolved.Collectible?.Code?.ToString();
+                        if (!string.IsNullOrWhiteSpace(resolvedCode)) seenCodes.Add(resolvedCode);
                     }
                     catch { }
                 }
@@ -1058,7 +1767,94 @@ namespace HandbookOpt
                     b?.Collectible?.Code?.ToString() ?? string.Empty,
                     StringComparison.OrdinalIgnoreCase));
                 StoreSampleCache(key, result);
+                if (pendingTagSearch != null) pendingTagSampleSearches[key] = pendingTagSearch;
+                else pendingTagSampleSearches.Remove(key);
                 return result;
+            }
+
+            bool AdvancePendingTagSampleSearches()
+            {
+                if (pendingTagSampleSearches.Count == 0 || rows.Count == 0) return false;
+                long now = Environment.TickCount64;
+                if (now < nextTagSampleScanAtMs) return false;
+                nextTagSampleScanAtMs = now + TagCollectibleScanIntervalMs;
+
+                // Solo avanzar las búsquedas que alimentan el popup visible. Las cachés
+                // parciales de recetas anteriores se conservan para cuando vuelvan a abrirse,
+                // pero no consumen tiempo de navegación mientras se muestra otra receta.
+                var states = new List<TagSampleSearchState>();
+                foreach (TagSampleSearchState state in pendingTagSampleSearches.Values)
+                {
+                    if (state?.Results == null) continue;
+                    for (int rowIndex = 0; rowIndex < rows.Count; rowIndex++)
+                    {
+                        if (ReferenceEquals(rows[rowIndex]?.Samples, state.Results))
+                        {
+                            states.Add(state);
+                            break;
+                        }
+                    }
+                }
+                if (states.Count == 0) return false;
+
+                int remainingBudget = TagCollectiblesPerScan;
+                bool addedAny = false;
+                for (int stateIndex = 0; stateIndex < states.Count && remainingBudget > 0; stateIndex++)
+                {
+                    TagSampleSearchState state = states[stateIndex];
+                    if (state == null || state.Ingredient == null
+                        || (state.Items == null && state.Blocks == null)
+                        || state.Results == null || state.SeenCodes == null || state.CacheKey == null)
+                    {
+                        if (state != null && state.CacheKey != null) pendingTagSampleSearches.Remove(state.CacheKey);
+                        continue;
+                    }
+
+                    int collectibleCount = state.Items != null ? state.Items.Count : state.Blocks.Count;
+                    int statesLeft = states.Count - stateIndex;
+                    int stateBudget = Math.Max(1, remainingBudget / Math.Max(1, statesLeft));
+                    int processed = 0;
+                    while (processed < stateBudget && remainingBudget > 0
+                        && state.NextIndex < collectibleCount
+                        && state.Results.Count < MaxSampleVariants)
+                    {
+                        CollectibleObject collectible = state.Items != null
+                            ? state.Items[state.NextIndex]
+                            : (CollectibleObject)state.Blocks[state.NextIndex];
+                        state.NextIndex++;
+                        processed++;
+                        remainingBudget--;
+                        if (collectible == null || collectible.IsMissing) continue;
+
+                        int previousCount = state.Results.Count;
+                        TryAddCandidate(state.Results, state.SeenCodes, state.Ingredient, new ItemStack(collectible), false);
+                        if (state.Results.Count > previousCount) addedAny = true;
+                    }
+
+                    if (state.NextIndex >= collectibleCount || state.Results.Count >= MaxSampleVariants)
+                        pendingTagSampleSearches.Remove(state.CacheKey);
+                }
+
+                if (addedAny)
+                {
+                    // Las muestras se comparten con la caché y la fila visible; ordenar
+                    // solo las listas activas mantiene un orden estable entre diapositivas.
+                    for (int i = 0; i < states.Count; i++)
+                    {
+                        List<ItemStack> results = states[i]?.Results;
+                        if (results == null) continue;
+                        try
+                        {
+                            results.Sort((a, b) => string.Compare(
+                                a?.Collectible?.Code?.ToString() ?? string.Empty,
+                                b?.Collectible?.Code?.ToString() ?? string.Empty,
+                                StringComparison.OrdinalIgnoreCase));
+                        }
+                        catch { }
+                    }
+                }
+
+                return addedAny;
             }
 
             void TryAddCandidate(List<ItemStack> result, HashSet<string> seenCodes,
@@ -1069,7 +1865,18 @@ namespace HandbookOpt
                 if (string.IsNullOrWhiteSpace(code) || seenCodes.Contains(code)) return;
 
                 bool matches;
-                try { matches = ingredient.SatisfiesAsIngredient(candidate, false); }
+                try
+                {
+                    if (ingredient.MatchingType == EnumRecipeMatchType.Exact
+                        && HasWildcardIngredientCode(ingredient))
+                    {
+                        matches = MatchesWildcardIngredientForTooltip(ingredient, candidate);
+                    }
+                    else
+                    {
+                        matches = ingredient.SatisfiesAsIngredient(candidate, false);
+                    }
+                }
                 catch
                 {
                     matches = allowResolvedFallback && ReferenceEquals(
@@ -1087,6 +1894,40 @@ namespace HandbookOpt
                 catch { }
             }
 
+            static bool HasWildcardIngredientCode(CraftingRecipeIngredient ingredient)
+            {
+                if (ingredient == null) return false;
+                try { return HasWildcardIngredientCode(ingredient.Code); }
+                catch { return false; }
+            }
+
+            static bool HasWildcardIngredientCode(AssetLocation code)
+            {
+                if (code == null) return false;
+                string value;
+                try { value = code.ToString(); }
+                catch { return false; }
+                return !string.IsNullOrEmpty(value)
+                    && (value.IndexOf('*') >= 0 || value.IndexOf('{') >= 0 || value.IndexOf('}') >= 0);
+            }
+
+            static bool MatchesWildcardIngredientForTooltip(CraftingRecipeIngredient ingredient, ItemStack candidate)
+            {
+                if (ingredient == null || candidate?.Collectible == null || candidate.Class != ingredient.Type)
+                    return false;
+
+                AssetLocation code = ingredient.Code;
+                if (code != null && !WildcardUtil.Match(code, candidate.Collectible.Code, ingredient.AllowedVariants))
+                    return false;
+
+                if (ingredient.SkipVariants != null && ingredient.SkipVariants.Length > 0
+                    && code != null
+                    && WildcardUtil.Match(code, candidate.Collectible.Code, ingredient.SkipVariants))
+                    return false;
+
+                return ingredient.CheckTags(candidate, candidate.Collectible);
+            }
+
             void EnsureSampleCacheWorld()
             {
                 IWorldAccessor world = client?.World;
@@ -1094,6 +1935,10 @@ namespace HandbookOpt
                 sampleCacheWorld = world;
                 sampleCache.Clear();
                 sampleCacheOrder.Clear();
+                variantFamilySlideCache.Clear();
+                variantFamilySlideCacheOrder.Clear();
+                pendingTagSampleSearches.Clear();
+                nextTagSampleScanAtMs = 0;
             }
 
             void StoreSampleCache(string key, List<ItemStack> samples)
@@ -1104,6 +1949,7 @@ namespace HandbookOpt
                 {
                     string oldest = sampleCacheOrder.Dequeue();
                     sampleCache.Remove(oldest);
+                    pendingTagSampleSearches.Remove(oldest);
                 }
             }
 
@@ -1127,6 +1973,15 @@ namespace HandbookOpt
             {
                 try { return ingredient?.Code?.ToString() ?? string.Empty; }
                 catch { return string.Empty; }
+            }
+
+            static bool SameTooltipOutput(ItemStack left, ItemStack right)
+            {
+                if (ReferenceEquals(left, right)) return true;
+                if (left == null || right == null) return false;
+                try { return Convert.ToBase64String(left.ToBytes()) == Convert.ToBase64String(right.ToBytes()); }
+                catch { return left.Collectible?.Id == right.Collectible?.Id
+                    && string.Equals(SafeStackName(left), SafeStackName(right), StringComparison.Ordinal); }
             }
 
             static string SafeStackName(ItemStack stack)
@@ -1201,7 +2056,9 @@ namespace HandbookOpt
                         ctx.SelectFontFace("sans-serif", FontSlant.Normal, FontWeight.Bold);
                         ctx.SetFontSize(titleFontSize);
                         ctx.SetSourceRGBA(1, 1, 1, 1);
-                        string title = FitText(string.IsNullOrWhiteSpace(recipe.Name) ? SafeStackName(recipe.Output) : recipe.Name, 48);
+                        string outputName = SafeStackName(displayOutput);
+                        if (string.IsNullOrWhiteSpace(outputName)) outputName = recipe.Name ?? SafeStackName(recipe.Output);
+                        string title = FitText(outputName, 48);
                         ctx.MoveTo(padding, titleY);
                         ctx.ShowText(title);
 
@@ -1306,21 +2163,11 @@ namespace HandbookOpt
                         ctx.ShowText(FitText(batchSummary, Math.Max(18, (textureWidth - padding * 2) / Math.Max(5, smallFontSize / 2))));
                     }
 
-                    // Reemplaza la textura anterior solo después de dibujar la nueva, y la libera
-                    // inmediatamente para que una diapositiva cada segundo no acumule texturas.
-                    var replacement = new LoadedTexture(client);
-                    try
-                    {
-                        generateTexture(surface, ref replacement, true);
-                        var previous = texture;
-                        texture = replacement;
-                        replacement = null;
-                        try { previous?.Dispose(); } catch { }
-                    }
-                    finally
-                    {
-                        try { replacement?.Dispose(); } catch { }
-                    }
+                    // Las diapositivas conservan siempre la misma geometría. Actualizar
+                    // la textura existente evita crear y liberar recursos GPU cada segundo;
+                    // el API solo la redimensiona cuando cambia el tamaño real del tooltip.
+                    if (texture == null) texture = new LoadedTexture(client);
+                    client.Gui.LoadOrUpdateCairoTexture(surface, true, ref texture);
                 }
             }
 
@@ -1347,6 +2194,15 @@ namespace HandbookOpt
         const int Cols = 6;
         const int Rows = 4;
         const int PageSize = Cols * Rows;
+        // Available muestra un máximo de 35 páginas (24 resultados por página).
+        const int MaxAvailablePages = 35;
+        const int MaxAvailableItems = PageSize * MaxAvailablePages;
+
+        sealed class AvailableRecipeMatch
+        {
+            public int RecipeIndex;
+            public int Batches;
+        }
 
         List<SkillItem> shown = new List<SkillItem>();
         List<bool> shownCraftable = new List<bool>();
@@ -1372,6 +2228,30 @@ namespace HandbookOpt
         const string PickerPreferencesFilename = "handbookopt-picker-preferences.json";
         readonly List<int> recentRecipeIndexes = new List<int>(MaxRecentRecipes);
         ItemStack reverseSearchIngredient;
+        // Caché de una sola consulta inversa: conserva las recetas que aceptan exactamente
+        // el ItemStack serializado seleccionado. Cambiar página o texto ya no reevalúa
+        // SatisfiesAsIngredient contra todo el catálogo.
+        IList<CompactRecipe> reverseSearchCacheCatalog;
+        string reverseSearchCacheIngredientKey;
+        int reverseSearchCacheCatalogCount = -1;
+        readonly List<int> reverseSearchCacheRecipeIndexes = new List<int>();
+        // Snapshot de inventario utilizado solo para disponibilidad visual/tooltip.
+        // La ruta real de transferencia de materiales nunca depende de esta caché.
+        Dictionary<int, int> ownedCountsCache;
+        Dictionary<int, List<ItemStack>> ownedSamplesCache;
+        string ownedCountsCacheSignature;
+        IWorldAccessor ownedCountsCacheWorld;
+        // Índice completo de recetas positivas para la revisión actual del inventario.
+        // No se limita la evaluación por número/orden de candidatos: el máximo de 35 páginas
+        // se aplica después, al conjunto visible que ya pasó por el agrupamiento ALT existente.
+        readonly List<AvailableRecipeMatch> availableRecipeMatchesCache = new List<AvailableRecipeMatch>(256);
+        // Los conteos profundos de recetas wildcard se calculan solo al mostrar su página.
+        readonly Dictionary<int, int> availableFullBatchCountCache = new Dictionary<int, int>(64);
+        IList<CompactRecipe> availableRecipeMatchesCacheCatalog;
+        IWorldAccessor availableRecipeMatchesCacheWorld;
+        string availableRecipeMatchesCacheSignature;
+        bool availableResultsTruncated;
+        int availableTotalMatchCount;
         CraftPickerPreferences pickerPreferences;
         bool preferencesLoaded;
         bool preferencesCanWrite = true;
@@ -1385,6 +2265,16 @@ namespace HandbookOpt
         readonly Dictionary<string, HashSet<string>> modFilterDomains =
             new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
         bool modFilterOptionsBuilt;
+        // Per-mod recipe indexes avoid rescanning the complete catalog on every filter change.
+        IList<CompactRecipe> modFilterRecipeIndexCatalog;
+        int modFilterRecipeIndexCatalogCount = -1;
+        readonly Dictionary<string, List<int>> modFilterRecipeIndexCache =
+            new Dictionary<string, List<int>>(StringComparer.OrdinalIgnoreCase);
+        // A catalog tile's craftability is stable for one owned-inventory snapshot.
+        readonly Dictionary<int, bool> visibleCraftabilityCache = new Dictionary<int, bool>();
+        string[] composedModFilterValues;
+        string[] composedModFilterNames;
+        string composedSelectedModFilter;
         LoadedTexture unavailableRecipeTexture;
         bool unavailableRecipeTextureLoadAttempted;
         RecipeIngredientTooltip hoverTooltip;
@@ -1441,7 +2331,7 @@ namespace HandbookOpt
 
         public CraftPickerDialog(ICoreClientAPI capi) : base(capi)
         {
-            hoverTooltip = new RecipeIngredientTooltip(capi);
+            hoverTooltip = new RecipeIngredientTooltip(capi, CountOwnedCached, CalculateTooltipBatches);
             LoadPickerPreferences();
             ApplySavedPickerPreferences();
             watchListener = capi.Event.RegisterGameTickListener(Watch, 200);
@@ -1508,7 +2398,11 @@ namespace HandbookOpt
                 string encoded = pickerPreferences.ReverseIngredientData;
                 if (string.IsNullOrWhiteSpace(encoded) || encoded.Length > 262144) return;
                 byte[] data = Convert.FromBase64String(encoded);
+                // Keep the byte[] overload for Vintage Story 1.22.7 runtime compatibility.
+                // Some game runtime builds do not expose the newer ReadOnlySpan<byte> constructor.
+#pragma warning disable CS0618
                 var restored = new ItemStack(data);
+#pragma warning restore CS0618
                 if (!restored.ResolveBlockOrItem(capi.World) || restored.Collectible == null) return;
 
                 string actualCode = restored.Collectible.Code?.ToString() ?? string.Empty;
@@ -1681,6 +2575,7 @@ namespace HandbookOpt
         // en la posición del ratón: el hover de las recetas de atrás no debe contar.
         bool IsMouseCoveredByOtherDialog()
         {
+            if (!HandbookOptMod.Config.ModalInputGuard) return false;
             try
             {
                 return capi?.Input != null
@@ -1862,8 +2757,9 @@ namespace HandbookOpt
         {
             if (capi?.World?.Player == null) return;
 
-            // Mantiene sincronizado el interruptor de pausa con el del Handbook vanilla.
-            HandbookOptPauseController.Poll(capi);
+            // Solo sondear el Handbook vanilla cuando la sincronización está habilitada.
+            // La pausa propia del selector funciona independientemente.
+            if (HandbookOptMod.Config.PauseSync) HandbookOptPauseController.Poll(capi);
 
             EnsureInventoryLifecycleHooks();
 
@@ -1915,6 +2811,8 @@ namespace HandbookOpt
             else if (!string.Equals(lastInventorySignature, inventorySignature, StringComparison.Ordinal))
             {
                 lastInventorySignature = inventorySignature;
+                InvalidateOwnedCountsCache();
+                hoverTooltip?.InvalidateAvailability();
                 dirty = true;
                 dirtyAt = capi.ElapsedMilliseconds;
             }
@@ -1933,7 +2831,19 @@ namespace HandbookOpt
                 if (!IsModFilterPopupOpen())
                 {
                     dirty = false;
-                    RebuildMatches();
+                    // En los filtros de catálogo, recientes y búsqueda inversa el conjunto
+                    // de recetas no depende del inventario. Al cambiar materiales basta
+                    // con recomponer la página visible para actualizar el resaltado; no
+                    // volver a recorrer todas las recetas ni reagrupar los resultados.
+                    bool membershipIndependentOfInventory = IsBrowsingRecipeCatalog()
+                        && !IsBrowsingRecentRecipes()
+                        && (!string.Equals(selectedModFilter, FilterUsesIngredient, StringComparison.OrdinalIgnoreCase)
+                            || IsBrowsingIngredientRecipes());
+                    if (membershipIndependentOfInventory)
+                    {
+                        if (!RefreshVisiblePageInPlace()) ComposeAndOpen();
+                    }
+                    else RebuildMatches(true);
                 }
             }
             else if (!IsOpened())
@@ -2013,6 +2923,8 @@ namespace HandbookOpt
             lastSig = "";
             recentRecipeIndexes.Clear();
             reverseSearchIngredient = null;
+            InvalidateReverseSearchCache();
+            InvalidateOwnedCountsCache();
             ingredientPickArmed = false;
         }
 
@@ -2040,10 +2952,13 @@ namespace HandbookOpt
         {
             modFilterOptionsBuilt = false;
             modFilterDomains.Clear();
+            InvalidateModFilterRecipeIndexCache();
             modFilterValues = new[] { FilterAvailable, FilterAllMods, FilterRecent };
             modFilterNames = GetBaseModFilterNames();
             selectedModFilter = FilterAvailable;
             reverseSearchIngredient = null;
+            InvalidateReverseSearchCache();
+            InvalidateOwnedCountsCache();
             pendingIngredientPreferenceRestore = false;
             ingredientPickArmed = false;
             page = 0;
@@ -2058,6 +2973,12 @@ namespace HandbookOpt
             var sb = new StringBuilder(512);
             AppendInventorySignature(sb, GetInv("backpack"));
             AppendInventorySignature(sb, GetInv("hotbar"));
+
+            // Opened storage inventories are optional; when disabled, do not subscribe to,
+            // enumerate, or include their change token in material-cache invalidation.
+            if (HandbookOptMod.Config.OpenStorageInventories)
+                sb.Append("|open-storages:").Append(OpenStorageInventoryProvider.GetChangeToken(capi)).Append('|');
+
             var craft = GetInv("craftinggrid");
             if (craft != null)
             {
@@ -2351,12 +3272,19 @@ namespace HandbookOpt
             }
 
             var recipeCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var recipeIndexesByDomain = new Dictionary<string, List<int>>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < CraftCatalog.Recipes.Count; i++)
             {
                 string domain = CraftCatalog.Recipes[i].SourceDomain?.Trim().ToLowerInvariant();
                 if (string.IsNullOrWhiteSpace(domain)) continue;
                 if (recipeCounts.TryGetValue(domain, out int count)) recipeCounts[domain] = count + 1;
                 else recipeCounts[domain] = 1;
+                if (!recipeIndexesByDomain.TryGetValue(domain, out List<int> domainIndexes))
+                {
+                    domainIndexes = new List<int>();
+                    recipeIndexesByDomain[domain] = domainIndexes;
+                }
+                domainIndexes.Add(i);
             }
 
             var groups = new Dictionary<string, ModFilterGroup>(StringComparer.OrdinalIgnoreCase);
@@ -2403,6 +3331,13 @@ namespace HandbookOpt
                 return byName != 0 ? byName : string.Compare(a.Key, b.Key, StringComparison.OrdinalIgnoreCase);
             });
 
+            InvalidateModFilterRecipeIndexCache();
+            modFilterRecipeIndexCatalog = CraftCatalog.Recipes;
+            modFilterRecipeIndexCatalogCount = CraftCatalog.Recipes.Count;
+            var allRecipeIndexes = new List<int>(CraftCatalog.Recipes.Count);
+            for (int i = 0; i < CraftCatalog.Recipes.Count; i++) allRecipeIndexes.Add(i);
+            modFilterRecipeIndexCache[FilterAllMods] = allRecipeIndexes;
+
             modFilterDomains.Clear();
             var values = new List<string> { FilterAvailable, FilterAllMods, FilterRecent };
             var names = new List<string>(GetBaseModFilterNames());
@@ -2413,6 +3348,20 @@ namespace HandbookOpt
                 values.Add(group.Key);
                 names.Add(CompactModFilterName(group.Label) + " (" + group.RecipeCount + ")");
                 modFilterDomains[group.Key] = group.Domains;
+
+                var filteredIndexes = new List<int>(group.RecipeCount);
+                foreach (string domain in group.Domains)
+                {
+                    if (!recipeIndexesByDomain.TryGetValue(domain, out List<int> domainIndexes)) continue;
+                    for (int recipePos = 0; recipePos < domainIndexes.Count; recipePos++)
+                    {
+                        int recipeIndex = domainIndexes[recipePos];
+                        if (group.Domains.Contains(CraftCatalog.Recipes[recipeIndex].SourceDomain))
+                            filteredIndexes.Add(recipeIndex);
+                    }
+                }
+                filteredIndexes.Sort();
+                modFilterRecipeIndexCache[group.Key] = filteredIndexes;
             }
             modFilterValues = values.ToArray();
             modFilterNames = names.ToArray();
@@ -2464,7 +3413,7 @@ namespace HandbookOpt
             dirty = true;
             dirtyAt = 0;
             SavePickerPreferences();
-            if (HandbookOptMod.IndexReady) RebuildMatches();
+            if (HandbookOptMod.IndexReady) RebuildMatches(true, true);
         }
 
         bool IsBrowsingRecipeCatalog()
@@ -2481,6 +3430,11 @@ namespace HandbookOpt
         {
             return string.Equals(selectedModFilter, FilterUsesIngredient, StringComparison.OrdinalIgnoreCase)
                 && reverseSearchIngredient?.Collectible != null;
+        }
+
+        bool IsBrowsingAvailable()
+        {
+            return !IsBrowsingRecipeCatalog() && !IsBrowsingRecentRecipes() && !IsBrowsingIngredientRecipes();
         }
 
         static bool RecipeUsesIngredient(CompactRecipe recipe, ItemStack candidate)
@@ -2502,6 +3456,57 @@ namespace HandbookOpt
                 }
             }
             return false;
+        }
+
+        List<int> GetReverseSearchRecipeIndexes()
+        {
+            IList<CompactRecipe> catalog = CraftCatalog.Recipes;
+            ItemStack candidate = reverseSearchIngredient;
+            if (catalog == null || candidate?.Collectible == null) return new List<int>();
+
+            string ingredientKey;
+            try
+            {
+                // ToBytes incluye los atributos/variantes serializados del stack, no solo
+                // el código del objeto. Si la serialización falla, no se reutiliza caché.
+                ingredientKey = Convert.ToBase64String(candidate.ToBytes());
+            }
+            catch
+            {
+                InvalidateReverseSearchCache();
+                var uncached = new List<int>();
+                for (int i = 0; i < catalog.Count; i++)
+                    if (RecipeUsesIngredient(catalog[i], candidate)) uncached.Add(i);
+                return uncached;
+            }
+
+            if (ReferenceEquals(reverseSearchCacheCatalog, catalog)
+                && reverseSearchCacheCatalogCount == catalog.Count
+                && string.Equals(reverseSearchCacheIngredientKey, ingredientKey, StringComparison.Ordinal))
+            {
+                return reverseSearchCacheRecipeIndexes;
+            }
+
+            reverseSearchCacheCatalog = catalog;
+            reverseSearchCacheIngredientKey = ingredientKey;
+            reverseSearchCacheCatalogCount = catalog.Count;
+            reverseSearchCacheRecipeIndexes.Clear();
+            for (int i = 0; i < catalog.Count; i++)
+            {
+                // Preservar el matcher de cada receta; no inferir compatibilidad por IDs,
+                // tags ni clases de ingrediente porque algunos mods definen reglas propias.
+                if (RecipeUsesIngredient(catalog[i], candidate))
+                    reverseSearchCacheRecipeIndexes.Add(i);
+            }
+            return reverseSearchCacheRecipeIndexes;
+        }
+
+        void InvalidateReverseSearchCache()
+        {
+            reverseSearchCacheCatalog = null;
+            reverseSearchCacheIngredientKey = null;
+            reverseSearchCacheCatalogCount = -1;
+            reverseSearchCacheRecipeIndexes.Clear();
         }
 
         void RememberRecentRecipe(int recipeIndex)
@@ -2527,7 +3532,41 @@ namespace HandbookOpt
             return domains.Contains(rec.SourceDomain);
         }
 
-        void RebuildMatches()
+        void InvalidateModFilterRecipeIndexCache()
+        {
+            modFilterRecipeIndexCatalog = null;
+            modFilterRecipeIndexCatalogCount = -1;
+            modFilterRecipeIndexCache.Clear();
+        }
+
+        List<int> GetModFilterRecipeIndexes()
+        {
+            IList<CompactRecipe> catalog = CraftCatalog.Recipes;
+            if (catalog == null) return new List<int>();
+
+            if (!ReferenceEquals(modFilterRecipeIndexCatalog, catalog)
+                || modFilterRecipeIndexCatalogCount != catalog.Count)
+            {
+                InvalidateModFilterRecipeIndexCache();
+                modFilterRecipeIndexCatalog = catalog;
+                modFilterRecipeIndexCatalogCount = catalog.Count;
+            }
+
+            string filterKey = string.IsNullOrWhiteSpace(selectedModFilter) ? FilterAvailable : selectedModFilter;
+            if (modFilterRecipeIndexCache.TryGetValue(filterKey, out List<int> cached)) return cached;
+
+            var indexes = new List<int>(string.Equals(filterKey, FilterAllMods, StringComparison.OrdinalIgnoreCase)
+                ? catalog.Count : Math.Min(catalog.Count, 4096));
+            for (int i = 0; i < catalog.Count; i++)
+            {
+                if (RecipePassesModFilter(catalog[i])) indexes.Add(i);
+            }
+
+            modFilterRecipeIndexCache[filterKey] = indexes;
+            return indexes;
+        }
+
+        void RebuildMatches(bool reuseComposer = false, bool dropdownSelectionAlreadyApplied = false)
         {
             // Keep the old group objects alive until we know whether their visible tiles
             // need rebuilding. RenderHandler closures keep references to these objects.
@@ -2546,7 +3585,6 @@ namespace HandbookOpt
             TryRestoreIngredientPreference();
             RefreshIngredientFilterOption();
             ValidateRestoredPickerFilter();
-            var counts = CountOwned();
 
             if (IsBrowsingRecentRecipes())
             {
@@ -2564,18 +3602,16 @@ namespace HandbookOpt
             }
             else if (IsBrowsingIngredientRecipes())
             {
-                // Completeness first: visit every recipe in the already-built catalogue and
-                // ask each ingredient's own matcher. Do not infer compatibility from IDs,
-                // MatchingType, Tags, or the concrete ingredient class; mods can implement
-                // matching rules that are not represented by those hints.
-                // This is an on-demand read-only query. It does not modify CraftCatalog,
-                // ByExactId, IndexGridRecipe(), recipe ordering, or any persistent index.
-                // A matcher that throws is skipped safely by RecipeUsesIngredient, rather
-                // than treating an unverified ingredient as a match.
-                for (int idx = 0; idx < CraftCatalog.Recipes.Count; idx++)
+                // La primera búsqueda evalúa el matcher real de cada ingrediente y guarda
+                // los índices compatibles. Cambiar texto/página o refrescar por inventario
+                // reutiliza ese resultado y no vuelve a recorrer todo el catálogo.
+                List<int> ingredientMatches = GetReverseSearchRecipeIndexes();
+                for (int i = 0; i < ingredientMatches.Count; i++)
                 {
+                    int idx = ingredientMatches[i];
+                    if (idx < 0 || idx >= CraftCatalog.Recipes.Count) continue;
                     CompactRecipe rec = CraftCatalog.Recipes[idx];
-                    if (!PassSearch(rec) || !RecipeUsesIngredient(rec, reverseSearchIngredient)) continue;
+                    if (rec == null || !PassSearch(rec)) continue;
                     matches.Add(idx);
                     times.Add(-1);
                 }
@@ -2585,70 +3621,33 @@ namespace HandbookOpt
                 // En modo glosario, listar todas las recetas del dominio elegido,
                 // no solo las que pueden fabricarse con el inventario actual.
                 // times = -1 significa "vista de catálogo; no mostrar cantidad".
-                for (int idx = 0; idx < CraftCatalog.Recipes.Count; idx++)
+                List<int> filteredIndexes = GetModFilterRecipeIndexes();
+                for (int i = 0; i < filteredIndexes.Count; i++)
                 {
+                    int idx = filteredIndexes[i];
+                    if (idx < 0 || idx >= CraftCatalog.Recipes.Count) continue;
                     CompactRecipe rec = CraftCatalog.Recipes[idx];
-                    if (!PassSearch(rec) || !RecipePassesModFilter(rec)) continue;
+                    if (!PassSearch(rec)) continue;
                     matches.Add(idx);
                     times.Add(-1);
                 }
             }
             else
             {
-                // Vista anterior: solo recetas que pueden fabricarse con los materiales
-                // del inventario o que ya están colocados en la cuadrícula.
-                var seen = new HashSet<int>();
-                foreach (var kv in counts)
+                // Available reutiliza el conjunto positivo completo para esta revisión del
+                // inventario. El texto se filtra después de evaluar todos los candidatos,
+                // de modo que una receta tardía no desaparezca por un presupuesto arbitrario.
+                Dictionary<int, int> counts = CountOwnedCached();
+                List<AvailableRecipeMatch> availableMatches = GetAvailableRecipeMatchesCached(counts);
+                var familyOutputPositions = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+                for (int i = 0; i < availableMatches.Count; i++)
                 {
-                    if (!CraftCatalog.ByExactId.TryGetValue(kv.Key, out var list)) continue;
-                    for (int i = 0; i < list.Count; i++) seen.Add(list[i]);
-                }
-                var orderedCandidates = new List<int>(seen);
-                orderedCandidates.Sort();
-
-                int checkedN = 0;
-                foreach (int idx in orderedCandidates)
-                {
-                    if (matches.Count >= 80) break;
-                    if (++checkedN > 4000) break;
-                    var rec = CraftCatalog.Recipes[idx];
-                    if (!PassSearch(rec)) continue;
-                    int n = HowMany(rec, counts, false);
-                    if (n > 0) n = Math.Min(n, MaxFit(rec, n));
-                    if (n <= 0) continue;
-                    matches.Add(idx);
-                    times.Add(n);
-                }
-
-                if (matches.Count < 80 && CraftCatalog.WildcardOnly.Count > 0 && CraftCatalog.WildcardOnly.Count < 2500)
-                {
-                    var wilds = CraftCatalog.WildcardOnly;
-                    for (int i = 0; i < wilds.Count && matches.Count < 80; i++)
-                    {
-                        int idx = wilds[i];
-                        var rec = CraftCatalog.Recipes[idx];
-                        if (!PassSearch(rec)) continue;
-                        int n = HowMany(rec, counts, false);
-                        if (n > 0) n = Math.Min(n, MaxFit(rec, n));
-                        if (n <= 0) continue;
-                        matches.Add(idx);
-                        times.Add(n);
-                    }
-                }
-
-                // Contar completamente las recetas con comodines solo en la vista
-                // disponible; la vista de glosario no tiene que calcular materiales.
-                for (int i = 0; i < matches.Count; i++)
-                {
-                    CompactRecipe rec = CraftCatalog.Recipes[matches[i]];
-                    bool hasWildcard = false;
-                    for (int j = 0; j < rec.Wild.Length; j++)
-                    {
-                        if (rec.Wild[j]) { hasWildcard = true; break; }
-                    }
-                    if (!hasWildcard) continue;
-                    int fullCount = HowMany(rec, counts, true);
-                    if (fullCount > 0) times[i] = Math.Min(fullCount, MaxFit(rec, fullCount));
+                    AvailableRecipeMatch available = availableMatches[i];
+                    int idx = available.RecipeIndex;
+                    if (idx < 0 || idx >= CraftCatalog.Recipes.Count) continue;
+                    CompactRecipe rec = CraftCatalog.Recipes[idx];
+                    if (rec == null || !PassSearch(rec)) continue;
+                    TryAppendAvailableFamilyMatch(idx, available.Batches, familyOutputPositions);
                 }
             }
 
@@ -2678,6 +3677,31 @@ namespace HandbookOpt
             // second tile that then needs to be hidden afterward.
             PromoteVariantGroupsIntoExistingTiles();
 
+            // Attribute-copy recipes (such as game:crate open/close) share a collectible
+            // ID but produce wood/state-specific results from the real input ItemStack.
+            // Keep each effective wood family separate while retaining its valid ALT directions.
+            if (IsBrowsingAvailable()) ExpandAvailableAttributeInputVariants();
+
+            availableResultsTruncated = false;
+            availableTotalMatchCount = 0;
+            if (!IsBrowsingRecipeCatalog())
+            {
+                // El total se mide después del agrupamiento ALT: cuenta mosaicos visibles,
+                // no clones de receta ni cantidades de tandas.
+                availableTotalMatchCount = matches.Count;
+                if (matches.Count > MaxAvailableItems)
+                {
+                    availableResultsTruncated = true;
+                    matches.RemoveRange(MaxAvailableItems, matches.Count - MaxAvailableItems);
+                    if (times.Count > MaxAvailableItems)
+                        times.RemoveRange(MaxAvailableItems, times.Count - MaxAvailableItems);
+                    if (matchVariantGroups.Count > MaxAvailableItems)
+                        matchVariantGroups.RemoveRange(MaxAvailableItems, matchVariantGroups.Count - MaxAvailableItems);
+                }
+            }
+
+            RefreshVisibleAvailableBatchCounts();
+
             int pages = Math.Max(1, (matches.Count + PageSize - 1) / PageSize);
             if (page >= pages) page = pages - 1;
             if (page < 0) page = 0;
@@ -2694,6 +3718,7 @@ namespace HandbookOpt
                 RecipeVariantDisplayGroup group = i < matchVariantGroups.Count ? matchVariantGroups[i] : null;
                 if (group != null)
                 {
+                    AppendVariantKeyField(signatureBuilder, group.InputKey ?? string.Empty);
                     for (int v = 0; v < group.RecipeIndexes.Count; v++)
                         signatureBuilder.Append(group.RecipeIndexes[v]).Append(',');
                 }
@@ -2709,6 +3734,7 @@ namespace HandbookOpt
                 return;
             }
             lastSig = sig;
+            if (reuseComposer && RefreshVisiblePageInPlace(dropdownSelectionAlreadyApplied)) return;
             ComposeAndOpen();
         }
 
@@ -2975,6 +4001,703 @@ namespace HandbookOpt
             matchVariantGroups = keptGroups;
         }
 
+        sealed class AttributeInputVariantCandidate
+        {
+            public string Identity;
+            public readonly Dictionary<int, int> IngredientIndexesByRecipe = new Dictionary<int, int>();
+            public readonly Dictionary<int, ItemStack> InputsByRecipe = new Dictionary<int, ItemStack>();
+            public readonly Dictionary<int, int> AvailableByRecipe = new Dictionary<int, int>();
+            public readonly Dictionary<int, ItemStack> OutputsByRecipe = new Dictionary<int, ItemStack>();
+        }
+
+        void ExpandAvailableAttributeInputVariants()
+        {
+            if (matches.Count == 0 || matchVariantGroups.Count != matches.Count || ownedCountsCache == null)
+                return;
+
+            var expandedMatches = new List<int>(matches.Count);
+            var expandedTimes = new List<int>(times.Count);
+            var expandedGroups = new List<RecipeVariantDisplayGroup>(matchVariantGroups.Count);
+
+            for (int row = 0; row < matches.Count; row++)
+            {
+                RecipeVariantDisplayGroup sourceGroup = matchVariantGroups[row];
+                List<AttributeInputVariantCandidate> candidates = BuildAttributeInputVariants(sourceGroup);
+                if (candidates == null || candidates.Count == 0)
+                {
+                    expandedMatches.Add(matches[row]);
+                    expandedTimes.Add(times[row]);
+                    expandedGroups.Add(sourceGroup);
+                    continue;
+                }
+
+                for (int v = 0; v < candidates.Count; v++)
+                {
+                    AttributeInputVariantCandidate candidate = candidates[v];
+                    var splitGroup = new RecipeVariantDisplayGroup
+                    {
+                        InputKey = (sourceGroup.InputKey ?? string.Empty) + "\u0002attribute:" + candidate.Identity,
+                        ActiveVariantIndex = sourceGroup.ActiveVariantIndex
+                    };
+
+                    // A source stack can satisfy only one side of a state-changing recipe
+                    // (for example, a closed crate can be opened, while an opened crate can
+                    // be closed). Keep per-recipe source stacks/counts instead of requiring
+                    // one physical input stack to match every ALT slide simultaneously.
+                    for (int recipePosition = 0; recipePosition < sourceGroup.RecipeIndexes.Count; recipePosition++)
+                    {
+                        int recipeIndex = sourceGroup.RecipeIndexes[recipePosition];
+                        if (!candidate.AvailableByRecipe.TryGetValue(recipeIndex, out int variantInputCount)
+                            || variantInputCount <= 0) continue;
+
+                        if (!candidate.OutputsByRecipe.TryGetValue(recipeIndex, out ItemStack expectedOutput)
+                            || expectedOutput?.Collectible == null) continue;
+                        int variantBatches = CalculateAttributeVariantBatchCount(recipeIndex, variantInputCount, expectedOutput);
+                        if (variantBatches <= 0) continue;
+                        splitGroup.RecipeIndexes.Add(recipeIndex);
+                        splitGroup.TimesByRecipe[recipeIndex] = variantBatches;
+                    }
+
+                    // Each visible ALT row contains only the directions that can currently
+                    // be made from this exact attribute family. A zero-count slide from a
+                    // different wood/state must not be presented as an available option.
+                    if (splitGroup.RecipeIndexes.Count == 0) continue;
+                    AttachAttributeInputVariant(splitGroup, candidate);
+
+                    int previousActiveRecipe = sourceGroup.RecipeIndexes.Count > 0
+                        ? sourceGroup.RecipeIndexes[Math.Max(0, Math.Min(sourceGroup.ActiveVariantIndex,
+                            sourceGroup.RecipeIndexes.Count - 1))]
+                        : matches[row];
+                    int activeRecipeIndex = splitGroup.RecipeIndexes.Contains(previousActiveRecipe)
+                        ? previousActiveRecipe : splitGroup.RecipeIndexes[0];
+                    splitGroup.ActiveVariantIndex = splitGroup.RecipeIndexes.IndexOf(activeRecipeIndex);
+
+                    expandedMatches.Add(activeRecipeIndex);
+                    expandedTimes.Add(splitGroup.TimesByRecipe.TryGetValue(activeRecipeIndex, out int activeBatches)
+                        ? activeBatches : 0);
+                    expandedGroups.Add(splitGroup);
+                }
+            }
+
+            matches.Clear();
+            matches.AddRange(expandedMatches);
+            times.Clear();
+            times.AddRange(expandedTimes);
+            matchVariantGroups = expandedGroups;
+        }
+
+        List<AttributeInputVariantCandidate> BuildAttributeInputVariants(RecipeVariantDisplayGroup group)
+        {
+            if (group?.RecipeIndexes == null || group.RecipeIndexes.Count == 0 || Samples == null)
+                return null;
+
+            int firstRecipeIndex = group.RecipeIndexes[0];
+            if (firstRecipeIndex < 0 || firstRecipeIndex >= CraftCatalog.Recipes.Count) return null;
+            CompactRecipe firstRecipe = CraftCatalog.Recipes[firstRecipeIndex];
+            if (!TryGetSingleAttributeSourceId(firstRecipe?.Recipe, out string sourceId)) return null;
+
+            int sourcePackedId = 0;
+            var ingredientIndexes = new Dictionary<int, int>();
+            ITreeAttribute outputOverrides = firstRecipe.Output?.Attributes?.Clone() ?? new TreeAttribute();
+
+            // The normalized family identity excludes only attributes explicitly replaced
+            // by every ALT output (e.g. lidState in both open/close recipes). Attributes
+            // that one ALT branch might preserve remain part of the identity, preventing
+            // distinct labelled/stateful objects from being merged accidentally.
+            for (int recipePosition = 0; recipePosition < group.RecipeIndexes.Count; recipePosition++)
+            {
+                int recipeIndex = group.RecipeIndexes[recipePosition];
+                if (recipeIndex < 0 || recipeIndex >= CraftCatalog.Recipes.Count) return null;
+                CompactRecipe recipe = CraftCatalog.Recipes[recipeIndex];
+                if (!TryGetSingleAttributeSourceId(recipe?.Recipe, out string candidateSourceId)
+                    || !string.Equals(sourceId, candidateSourceId, StringComparison.Ordinal)) return null;
+
+                int ingredientIndex = FindRecipeIngredientIndex(recipe, sourceId);
+                if (ingredientIndex < 0 || ingredientIndex >= recipe.Ings.Length) return null;
+                int packedId = CraftCatalog.Pack(recipe.Ings[ingredientIndex]?.ResolvedItemStack?.Collectible);
+                if (packedId == 0) return null;
+                if (sourcePackedId == 0) sourcePackedId = packedId;
+                else if (sourcePackedId != packedId) return null;
+
+                ingredientIndexes[recipeIndex] = ingredientIndex;
+                if (recipePosition > 0)
+                    KeepOnlyCommonOutputOverrideAttributes(outputOverrides, recipe.Output?.Attributes);
+            }
+
+            if (sourcePackedId == 0 || !Samples.TryGetValue(sourcePackedId, out List<ItemStack> sourceSamples)
+                || sourceSamples == null || sourceSamples.Count == 0) return null;
+
+            var result = new List<AttributeInputVariantCandidate>(Math.Min(sourceSamples.Count, 16));
+            var resultByIdentity = new Dictionary<string, AttributeInputVariantCandidate>(StringComparer.Ordinal);
+
+            // Evaluate each ALT recipe against the real stacks that are actually present.
+            // Different ALT directions may require different source states, but their
+            // normalized copied attributes resolve to the same concrete family identity.
+            for (int recipePosition = 0; recipePosition < group.RecipeIndexes.Count; recipePosition++)
+            {
+                int recipeIndex = group.RecipeIndexes[recipePosition];
+                CompactRecipe recipe = CraftCatalog.Recipes[recipeIndex];
+                int ingredientIndex = ingredientIndexes[recipeIndex];
+
+                for (int sampleIndex = 0; sampleIndex < sourceSamples.Count; sampleIndex++)
+                {
+                    ItemStack sample = sourceSamples[sampleIndex];
+                    if (sample?.Collectible == null || sample.StackSize <= 0
+                        || !IngredientMatches(recipe, ingredientIndex, sample)) continue;
+
+                    ItemStack preview = BuildAttributeAwareOutputPreview(recipe, ingredientIndex, sample);
+                    if (preview?.Collectible == null) continue;
+                    string identity = BuildAttributeInputVariantIdentity(sample, outputOverrides);
+                    if (string.IsNullOrEmpty(identity)) continue;
+
+                    if (!resultByIdentity.TryGetValue(identity, out AttributeInputVariantCandidate candidate))
+                    {
+                        candidate = new AttributeInputVariantCandidate { Identity = identity };
+                        resultByIdentity[identity] = candidate;
+                        result.Add(candidate);
+                    }
+
+                    if (candidate.OutputsByRecipe.TryGetValue(recipeIndex, out ItemStack existingOutput)
+                        && !OutputsDemonstrablyEquivalent(existingOutput, preview))
+                    {
+                        // If two concrete inputs serialize to the same normalized source
+                        // attributes but yield different preview outputs for this recipe,
+                        // fail closed and keep a separate candidate instead of merging them.
+                        identity += "\u0003output:" + BuildItemStackVariantIdentity(preview);
+                        if (!resultByIdentity.TryGetValue(identity, out candidate))
+                        {
+                            candidate = new AttributeInputVariantCandidate { Identity = identity };
+                            resultByIdentity[identity] = candidate;
+                            result.Add(candidate);
+                        }
+                    }
+
+                    if (!candidate.OutputsByRecipe.ContainsKey(recipeIndex))
+                    {
+                        candidate.IngredientIndexesByRecipe[recipeIndex] = ingredientIndex;
+                        ItemStack representative = sample.Clone();
+                        representative.StackSize = 1;
+                        candidate.InputsByRecipe[recipeIndex] = representative;
+                        candidate.OutputsByRecipe[recipeIndex] = preview;
+                        candidate.AvailableByRecipe[recipeIndex] = sample.StackSize;
+                    }
+                    else
+                    {
+                        candidate.AvailableByRecipe[recipeIndex] += sample.StackSize;
+                    }
+                }
+            }
+
+            return result;
+        }
+
+        static bool TryGetSingleAttributeSourceId(GridRecipe recipe, out string sourceId)
+        {
+            sourceId = null;
+            if (recipe == null) return false;
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(recipe.CopyAttributesFrom)) ids.Add(recipe.CopyAttributesFrom);
+                if (recipe.MergeAttributesFrom != null)
+                {
+                    for (int i = 0; i < recipe.MergeAttributesFrom.Length; i++)
+                    {
+                        string id = recipe.MergeAttributesFrom[i];
+                        if (!string.IsNullOrWhiteSpace(id)) ids.Add(id);
+                    }
+                }
+            }
+            catch { return false; }
+
+            // One independently variable source can be selected without guessing how
+            // several merged inputs should be paired. Multi-source combinations stay on
+            // the existing safe/native path until their Cartesian variants are modelled.
+            if (ids.Count != 1) return false;
+            foreach (string id in ids) sourceId = id;
+            return !string.IsNullOrWhiteSpace(sourceId);
+        }
+
+        static int FindRecipeIngredientIndex(CompactRecipe recipe, string ingredientId)
+        {
+            if (recipe?.Ings == null || string.IsNullOrWhiteSpace(ingredientId)) return -1;
+            int found = -1;
+            for (int i = 0; i < recipe.Ings.Length; i++)
+            {
+                if (!string.Equals(recipe.Ings[i]?.Id, ingredientId, StringComparison.Ordinal)) continue;
+                if (found >= 0) return -1;
+                found = i;
+            }
+            return found;
+        }
+
+        static ItemStack BuildAttributeAwareOutputPreview(CompactRecipe recipe, int selectedIngredientIndex, ItemStack selectedInput)
+        {
+            if (recipe?.Recipe == null || recipe.Output?.Collectible == null) return null;
+            // A mod may change the output from OnCreatedByCrafting (collectible or
+            // behavior override). Executing arbitrary third-party callbacks merely to
+            // draw a tooltip can have side effects, so such recipes are deliberately
+            // kept out of synthesized attribute-preview families.
+            if (CraftCatalog.HasCustomCraftingOutputCallback(recipe.Output.Collectible)) return null;
+            try
+            {
+                ItemStack output = recipe.Output.Clone();
+                GridRecipe sourceRecipe = recipe.Recipe;
+
+                if (!string.IsNullOrWhiteSpace(sourceRecipe.CopyAttributesFrom))
+                {
+                    int sourceIndex = FindRecipeIngredientIndex(recipe, sourceRecipe.CopyAttributesFrom);
+                    ItemStack sourceStack = sourceIndex == selectedIngredientIndex
+                        ? selectedInput
+                        : (sourceIndex >= 0 && sourceIndex < recipe.Ings.Length ? recipe.Ings[sourceIndex]?.ResolvedItemStack : null);
+                    MergePreviewInputAttributes(output, sourceStack);
+                }
+
+                string[] mergeIds = sourceRecipe.MergeAttributesFrom ?? Array.Empty<string>();
+                for (int i = 0; i < mergeIds.Length; i++)
+                {
+                    int sourceIndex = FindRecipeIngredientIndex(recipe, mergeIds[i]);
+                    ItemStack sourceStack = sourceIndex == selectedIngredientIndex
+                        ? selectedInput
+                        : (sourceIndex >= 0 && sourceIndex < recipe.Ings.Length ? recipe.Ings[sourceIndex]?.ResolvedItemStack : null);
+                    MergePreviewInputAttributes(output, sourceStack);
+                }
+
+                return output;
+            }
+            catch { return null; }
+        }
+
+        static void MergePreviewInputAttributes(ItemStack output, ItemStack input)
+        {
+            if (output == null || input == null) return;
+            ITreeAttribute merged = input.Attributes?.Clone() as ITreeAttribute ?? new TreeAttribute();
+            if (output.Attributes != null) merged.MergeTree(output.Attributes);
+            output.Attributes = merged;
+        }
+
+        static void KeepOnlyCommonOutputOverrideAttributes(ITreeAttribute common, ITreeAttribute nextOutput)
+        {
+            if (common == null) return;
+            var remove = new List<string>();
+            foreach (KeyValuePair<string, IAttribute> pair in common)
+            {
+                if (nextOutput == null || !nextOutput.TryGetAttribute(pair.Key, out IAttribute nextValue))
+                {
+                    remove.Add(pair.Key);
+                    continue;
+                }
+
+                if (pair.Value is ITreeAttribute commonChild)
+                {
+                    if (nextValue is ITreeAttribute nextChild)
+                    {
+                        KeepOnlyCommonOutputOverrideAttributes(commonChild, nextChild);
+                        if (commonChild.Count == 0) remove.Add(pair.Key);
+                    }
+                    else remove.Add(pair.Key);
+                }
+                else if (nextValue is ITreeAttribute || pair.Value?.GetType() != nextValue?.GetType())
+                {
+                    // Different attribute representations are not treated as a shared
+                    // override. Keeping the source value in the family identity is safer
+                    // than collapsing two inputs whose merge semantics may differ.
+                    remove.Add(pair.Key);
+                }
+            }
+            for (int i = 0; i < remove.Count; i++) common.RemoveAttribute(remove[i]);
+        }
+
+        static string BuildAttributeInputVariantIdentity(ItemStack sample, ITreeAttribute outputOverrides)
+        {
+            try
+            {
+                if (sample?.Collectible == null) return null;
+                ItemStack normalized = sample.Clone();
+                normalized.StackSize = 1;
+                if (normalized.Attributes != null)
+                {
+                    ITreeAttribute attributes = normalized.Attributes.Clone();
+                    RemoveOverriddenPreviewAttributes(attributes, outputOverrides);
+                    normalized.Attributes = attributes.Count > 0 ? attributes : null;
+                }
+                return TryBuildStableItemStackIdentity(normalized, out string identity) ? identity : null;
+            }
+            catch { return null; }
+        }
+
+        static string BuildItemStackVariantIdentity(ItemStack stack)
+        {
+            try { return Convert.ToBase64String(stack?.ToBytes() ?? Array.Empty<byte>()); }
+            catch { return Guid.NewGuid().ToString("N"); }
+        }
+
+        static void RemoveOverriddenPreviewAttributes(ITreeAttribute source, ITreeAttribute overrides)
+        {
+            if (source == null || overrides == null) return;
+            foreach (KeyValuePair<string, IAttribute> pair in overrides)
+            {
+                if (pair.Value is ITreeAttribute overrideTree
+                    && source.TryGetAttribute(pair.Key, out IAttribute sourceAttribute)
+                    && sourceAttribute is ITreeAttribute sourceTree)
+                {
+                    RemoveOverriddenPreviewAttributes(sourceTree, overrideTree);
+                    if (sourceTree.Count == 0) source.RemoveAttribute(pair.Key);
+                }
+                else
+                {
+                    source.RemoveAttribute(pair.Key);
+                }
+            }
+        }
+
+        void AttachAttributeInputVariant(RecipeVariantDisplayGroup group, AttributeInputVariantCandidate candidate)
+        {
+            if (group == null || candidate == null) return;
+            group.AttributeInputStacksByRecipe.Clear();
+            group.AttributeInputAvailableCountsByRecipe.Clear();
+            group.AttributeInputIndexesByRecipe.Clear();
+            group.AttributeOutputPreviews.Clear();
+            foreach (KeyValuePair<int, int> pair in candidate.IngredientIndexesByRecipe)
+                group.AttributeInputIndexesByRecipe[pair.Key] = pair.Value;
+            foreach (KeyValuePair<int, ItemStack> pair in candidate.InputsByRecipe)
+                group.AttributeInputStacksByRecipe[pair.Key] = pair.Value?.Clone();
+            foreach (KeyValuePair<int, int> pair in candidate.AvailableByRecipe)
+                group.AttributeInputAvailableCountsByRecipe[pair.Key] = pair.Value;
+            foreach (KeyValuePair<int, ItemStack> pair in candidate.OutputsByRecipe)
+                group.AttributeOutputPreviews[pair.Key] = pair.Value?.Clone();
+        }
+
+        int CalculateAttributeVariantBatchCount(int recipeIndex, int variantInputCount,
+            ItemStack expectedOutput, Dictionary<int, int> sourceCounts = null)
+        {
+            if (recipeIndex < 0 || recipeIndex >= CraftCatalog.Recipes.Count || variantInputCount <= 0
+                || expectedOutput?.Collectible == null) return 0;
+            CompactRecipe recipe = CraftCatalog.Recipes[recipeIndex];
+            if (recipe?.Ings == null) return 0;
+
+            int ingredientIndex = FindAnyAttributeSourceIngredientIndex(recipe);
+            if (ingredientIndex < 0) return 0;
+            int packedId = CraftCatalog.Pack(recipe.Ings[ingredientIndex]?.ResolvedItemStack?.Collectible);
+            if (packedId == 0 || Samples == null || !Samples.TryGetValue(packedId, out List<ItemStack> originalSourceSamples))
+                return 0;
+
+            // HowMany() uses the global Samples buckets for wildcard/deep ingredient
+            // checks. Temporarily restrict only the copied-attribute source bucket to
+            // stacks that produce this exact effective output, so another wood/state
+            // cannot inflate the Available count for the selected row.
+            Dictionary<int, List<ItemStack>> previousSamples = Samples;
+            try
+            {
+                var filteredSamples = CopySampleBuckets(previousSamples);
+                var matchingSamples = new List<ItemStack>(originalSourceSamples.Count);
+                for (int i = 0; i < originalSourceSamples.Count; i++)
+                {
+                    ItemStack sample = originalSourceSamples[i];
+                    if (sample?.Collectible == null || sample.StackSize <= 0
+                        || !IngredientMatches(recipe, ingredientIndex, sample)) continue;
+                    if (!IsForcedAttributeInputVariant(recipe, ingredientIndex, sample, expectedOutput)) continue;
+                    matchingSamples.Add(sample);
+                }
+                if (matchingSamples.Count == 0) return 0;
+                filteredSamples[packedId] = matchingSamples;
+                Samples = filteredSamples;
+
+                Dictionary<int, int> source = sourceCounts ?? ownedCountsCache;
+                if (source == null) return 0;
+                var counts = new Dictionary<int, int>(source);
+                counts[packedId] = Math.Min(counts.TryGetValue(packedId, out int total) ? total : 0, variantInputCount);
+                int possible = HowMany(recipe, counts, true);
+                return possible > 0 ? Math.Min(possible, MaxFit(recipe, possible)) : 0;
+            }
+            catch { return 0; }
+            finally
+            {
+                Samples = previousSamples;
+            }
+        }
+
+        static int FindAnyAttributeSourceIngredientIndex(CompactRecipe recipe)
+        {
+            return TryGetSingleAttributeSourceId(recipe?.Recipe, out string sourceId)
+                ? FindRecipeIngredientIndex(recipe, sourceId)
+                : -1;
+        }
+
+        static ItemStack GetAttributeAwareDisplayOutput(CompactRecipe recipe, RecipeVariantDisplayGroup group, int recipeIndex)
+        {
+            ItemStack displayOutput;
+            if (group?.AttributeOutputPreviews != null
+                && group.AttributeOutputPreviews.TryGetValue(recipeIndex, out ItemStack preview)
+                && preview?.Collectible != null)
+                displayOutput = preview;
+            else
+                displayOutput = WithDefaultVariantTypes(recipe?.Recipe, recipe?.Output);
+
+            // A carousel preview can contain a resolved output that bypassed the
+            // default-type seed used for CopyAttributesFrom/MergeAttributesFrom.
+            // Prepare only this display stack; never change the catalog recipe.
+            return EnsureRenderedVariantTypes(displayOutput);
+        }
+
+        // Forgotten Armory 2.x (y el resto de mods sobre Attribute Rendering Library)
+        // elige forma y textura desde attributes.types. Las recetas de reparación copian
+        // esos atributos del objeto gastado y el output resuelto llega vacío: sin "types"
+        // la forma {decoration} no existe y el icono es el cubo negro "unknown".
+        // Para la ficha se reutilizan los types "none" de la receta de fabricación del
+        // mismo objeto. No se muta el output del catálogo ni la receta real.
+        static List<CompactRecipe> defaultVariantTypesCatalog;
+        static Dictionary<int, ITreeAttribute> defaultVariantTypesByPackedId;
+
+        static ItemStack WithDefaultVariantTypes(GridRecipe recipe, ItemStack output)
+        {
+            if (output?.Collectible == null || !RecipeCopiesInputAttributes(recipe)) return output;
+            if (GetVariantTypesTree(output) != null) return output;
+            ITreeAttribute defaults = FindDefaultVariantTypes(output.Collectible);
+            if (defaults == null || defaults.Count == 0) return output;
+            try
+            {
+                ItemStack seeded = output.Clone();
+                ITreeAttribute attributes = seeded.Attributes?.Clone() as ITreeAttribute ?? new TreeAttribute();
+                IAttribute clonedTypes = defaults.Clone();
+                if (clonedTypes == null) return output;
+                attributes["types"] = clonedTypes;
+                seeded.Attributes = attributes;
+                return seeded;
+            }
+            catch { return output; }
+        }
+
+        static ItemStack EnsureRenderedVariantTypes(ItemStack stack)
+        {
+            if (stack?.Collectible == null || GetVariantTypesTree(stack) != null) return stack;
+            if (!UsesCustomHandbookRecipeRender(stack.Collectible)) return stack;
+            ITreeAttribute defaults = FindDefaultVariantTypes(stack.Collectible);
+            if (defaults == null || defaults.Count == 0) return stack;
+            try
+            {
+                ItemStack seeded = stack.Clone();
+                ITreeAttribute attributes = seeded.Attributes?.Clone() as ITreeAttribute ?? new TreeAttribute();
+                IAttribute clonedTypes = defaults.Clone();
+                if (clonedTypes == null) return stack;
+                attributes["types"] = clonedTypes;
+                seeded.Attributes = attributes;
+                return seeded;
+            }
+            catch { return stack; }
+        }
+
+        static bool RecipeCopiesInputAttributes(GridRecipe recipe)
+        {
+            if (recipe == null) return false;
+            if (!string.IsNullOrWhiteSpace(recipe.CopyAttributesFrom)) return true;
+            string[] merged = recipe.MergeAttributesFrom;
+            return merged != null && merged.Length > 0;
+        }
+
+        static ITreeAttribute GetVariantTypesTree(ItemStack stack)
+        {
+            if (stack?.Attributes == null) return null;
+            try
+            {
+                if (stack.Attributes.TryGetAttribute("types", out IAttribute attribute)
+                    && attribute is ITreeAttribute types && types.Count > 0)
+                    return types;
+            }
+            catch { /* un árbol de atributos ilegible no es un types usable */ }
+            return null;
+        }
+
+        static ITreeAttribute FindDefaultVariantTypes(CollectibleObject collectible)
+        {
+            EnsureDefaultVariantTypesCache();
+            if (collectible == null || defaultVariantTypesByPackedId == null) return null;
+            int packedId = CraftCatalog.Pack(collectible);
+            return defaultVariantTypesByPackedId.TryGetValue(packedId, out ITreeAttribute types) ? types : null;
+        }
+
+        static void EnsureDefaultVariantTypesCache()
+        {
+            List<CompactRecipe> recipes = CraftCatalog.Recipes;
+            if (ReferenceEquals(defaultVariantTypesCatalog, recipes) && defaultVariantTypesByPackedId != null) return;
+            defaultVariantTypesCatalog = recipes;
+            defaultVariantTypesByPackedId = new Dictionary<int, ITreeAttribute>();
+            if (recipes == null) return;
+
+            var preferred = new HashSet<int>();
+            for (int i = 0; i < recipes.Count; i++)
+            {
+                ItemStack output = recipes[i]?.Output;
+                ITreeAttribute types = GetVariantTypesTree(output);
+                if (types == null || output.Collectible == null) continue;
+                int packedId = CraftCatalog.Pack(output.Collectible);
+                if (preferred.Contains(packedId)) continue;
+                ITreeAttribute copy = types.Clone() as ITreeAttribute;
+                if (copy == null || copy.Count == 0) continue;
+                bool plain = VariantTypesArePlain(copy);
+                if (plain || !defaultVariantTypesByPackedId.ContainsKey(packedId))
+                    defaultVariantTypesByPackedId[packedId] = copy;
+                if (plain) preferred.Add(packedId);
+            }
+        }
+
+        static bool VariantTypesArePlain(ITreeAttribute types)
+        {
+            if (types == null || types.Count == 0) return false;
+            foreach (KeyValuePair<string, IAttribute> pair in types)
+            {
+                string value;
+                try { value = pair.Value?.ToString(); }
+                catch { return false; }
+                if (!string.Equals(value, "none", StringComparison.OrdinalIgnoreCase)) return false;
+            }
+            return true;
+        }
+
+        sealed class HandbookRenderMode
+        {
+            public bool Custom;
+            // Some Forgotten Armory helmets declare a 2x GUI transform (and Z rotation).
+            // The recipe preview has a fixed slot clip; compensate only for scale above 1x.
+            public float ExcessScale;
+        }
+
+        static readonly ConditionalWeakTable<CollectibleObject, HandbookRenderMode> HandbookRenderModes =
+            new ConditionalWeakTable<CollectibleObject, HandbookRenderMode>();
+
+        // Attribute Rendering Library dibuja sus recetas en OnHandbookRecipeRender
+        // (escala 0.58, y las reparaciones con durabilidad a cero). Esos guiTransform
+        // están hechos para ese tamaño. El resto de objetos conserva el icono actual.
+        static bool UsesCustomHandbookRecipeRender(CollectibleObject collectible)
+        {
+            if (collectible == null) return false;
+            try
+            {
+                return HandbookRenderModes.GetValue(collectible, InspectHandbookRenderMode).Custom;
+            }
+            catch { return false; }
+        }
+
+        static HandbookRenderMode InspectHandbookRenderMode(CollectibleObject collectible)
+        {
+            bool custom = false;
+            try
+            {
+                CollectibleBehavior[] behaviors = collectible?.CollectibleBehaviors;
+                if (behaviors != null)
+                {
+                    for (int i = 0; i < behaviors.Length; i++)
+                    {
+                        CollectibleBehavior behavior = behaviors[i];
+                        if (behavior == null) continue;
+                        MethodInfo method = behavior.GetType().GetMethod(
+                            "OnHandbookRecipeRender",
+                            BindingFlags.Instance | BindingFlags.Public);
+                        Type declaredOn = method?.DeclaringType;
+                        if (declaredOn != null && declaredOn != typeof(CollectibleBehavior))
+                        {
+                            custom = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            catch { custom = false; }
+            return new HandbookRenderMode
+            {
+                Custom = custom,
+                ExcessScale = ReadExcessGuiScale(collectible)
+            };
+        }
+
+        static float ReadExcessGuiScale(CollectibleObject collectible)
+        {
+            if (collectible == null) return 1f;
+            try
+            {
+                // GuiTransform es un campo público de CollectibleObject, no una propiedad.
+                // Scale además es solo de escritura: el valor real queda en ScaleXYZ.
+                object transform = null;
+                for (Type type = collectible.GetType(); type != null && transform == null; type = type.BaseType)
+                {
+                    PropertyInfo property = type.GetProperty("GuiTransform",
+                        BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+                    if (property != null && property.CanRead)
+                        transform = property.GetValue(collectible, null);
+                    if (transform == null)
+                    {
+                        FieldInfo field = type.GetField("GuiTransform",
+                            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+                        if (field != null) transform = field.GetValue(collectible);
+                    }
+                }
+                if (transform == null) return 1f;
+
+                float scale = MaxAbsAxis(Member(transform, "ScaleXYZ"));
+                float uniform = AbsFloat(Member(transform, "Scale"));
+                if (uniform > scale) scale = uniform;
+                if (float.IsNaN(scale) || float.IsInfinity(scale) || scale < 1.05f) return 1f;
+                return Math.Min(scale, 8f);
+            }
+            catch { return 1f; }
+        }
+
+        static object Member(object target, string name)
+        {
+            if (target == null) return null;
+            Type type = target.GetType();
+            PropertyInfo property = type.GetProperty(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            if (property != null && property.CanRead)
+            {
+                try { return property.GetValue(target, null); }
+                catch { /* Scale es solo setter */ }
+            }
+            FieldInfo field = type.GetField(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            return field?.GetValue(target);
+        }
+
+        static float AbsFloat(object value)
+        {
+            if (value is float number) return Math.Abs(number);
+            if (value is double numberD) return Math.Abs((float)numberD);
+            return 0f;
+        }
+
+        static float MaxAbsAxis(object vector)
+        {
+            if (vector == null) return 0f;
+            float max = 0f;
+            foreach (string axis in new[] { "X", "Y", "Z" })
+            {
+                float component = AbsFloat(Member(vector, axis));
+                if (component > max) max = component;
+            }
+            return max;
+        }
+
+        static string SafeRecipeOutputName(ItemStack stack)
+        {
+            try
+            {
+                string name = stack?.GetName();
+                if (!string.IsNullOrWhiteSpace(name)) return name;
+                return stack?.Collectible?.Code?.ToShortString() ?? string.Empty;
+            }
+            catch
+            {
+                try { return stack?.Collectible?.Code?.ToShortString() ?? string.Empty; }
+                catch { return string.Empty; }
+            }
+        }
+
+        bool IsForcedAttributeInputVariant(CompactRecipe recipe, int ingredientIndex,
+            ItemStack candidateInput, ItemStack expectedOutput)
+        {
+            if (expectedOutput == null) return true;
+            ItemStack candidateOutput = BuildAttributeAwareOutputPreview(recipe, ingredientIndex, candidateInput);
+            return candidateOutput != null && OutputsDemonstrablyEquivalent(candidateOutput, expectedOutput);
+        }
+
         string GetRecipeInputKeyCached(int recipeIndex)
         {
             if (!ReferenceEquals(variantKeyCacheCatalog, CraftCatalog.Recipes))
@@ -2993,6 +4716,140 @@ namespace HandbookOpt
             return key;
         }
 
+        void TryAppendAvailableFamilyMatch(int recipeIndex, int availableBatches,
+            Dictionary<string, List<int>> familyOutputPositions)
+        {
+            if (recipeIndex < 0 || recipeIndex >= CraftCatalog.Recipes.Count) return;
+            CompactRecipe candidate = CraftCatalog.Recipes[recipeIndex];
+            string familyOutputKey = BuildFamilyOutputDedupKey(candidate);
+
+            if (!string.IsNullOrEmpty(familyOutputKey)
+                && familyOutputPositions != null
+                && familyOutputPositions.TryGetValue(familyOutputKey, out List<int> positions))
+            {
+                for (int i = 0; i < positions.Count; i++)
+                {
+                    int position = positions[i];
+                    if (position < 0 || position >= matches.Count) continue;
+                    int currentRecipeIndex = matches[position];
+                    if (currentRecipeIndex < 0 || currentRecipeIndex >= CraftCatalog.Recipes.Count) continue;
+
+                    CompactRecipe current = CraftCatalog.Recipes[currentRecipeIndex];
+                    if (!RecipesEquivalentVariantFamilyOutput(current, candidate)) continue;
+
+                    // Retain the real tier recipe that can currently craft the most batches.
+                    // It remains a real engine-generated recipe; no ingredients/output are synthesized.
+                    if (availableBatches > times[position])
+                    {
+                        matches[position] = recipeIndex;
+                        times[position] = availableBatches;
+                    }
+                    return;
+                }
+
+                // Similar family/output key but different crafting semantics: retain another row.
+                positions.Add(matches.Count);
+            }
+            else if (!string.IsNullOrEmpty(familyOutputKey) && familyOutputPositions != null)
+            {
+                familyOutputPositions[familyOutputKey] = new List<int>(1) { matches.Count };
+            }
+
+            matches.Add(recipeIndex);
+            times.Add(availableBatches);
+        }
+
+        static string BuildFamilyOutputDedupKey(CompactRecipe recipe)
+        {
+            if (recipe == null || string.IsNullOrEmpty(recipe.VariantFamilyKey)
+                || recipe.Output?.Collectible == null)
+                return null;
+
+            try
+            {
+                string outputCode = recipe.Output.Collectible.Code?.ToString();
+                if (string.IsNullOrWhiteSpace(outputCode)
+                    || !TryBuildStableItemStackIdentity(recipe.Output, out string resolvedOutputIdentity))
+                    return null;
+
+                var key = new StringBuilder(256);
+                AppendVariantKeyField(key, recipe.VariantFamilyKey);
+                AppendVariantKeyField(key, recipe.Output.Collectible is Block ? "block" : "item");
+                AppendVariantKeyField(key, outputCode);
+                AppendVariantKeyField(key, recipe.Output.StackSize.ToString(CultureInfo.InvariantCulture));
+                // Use the effective resolved stack, not only JSON attributes, so other output states remain distinct.
+                AppendVariantKeyField(key, resolvedOutputIdentity);
+                return key.ToString();
+            }
+            catch
+            {
+                // If output identity is uncertain, fail closed and keep the recipe as a separate row.
+                return null;
+            }
+        }
+
+        bool RecipesEquivalentVariantFamilyOutput(CompactRecipe a, CompactRecipe b)
+        {
+            if (a == null || b == null || string.IsNullOrEmpty(a.VariantFamilyKey)
+                || !string.Equals(a.VariantFamilyKey, b.VariantFamilyKey, StringComparison.Ordinal)
+                || !RecipesDemonstrablyEquivalent(a, b))
+                return false;
+
+            if (a.Ings == null || b.Ings == null || a.Slots == null || b.Slots == null
+                || a.Ings.Length == 0 || a.Ings.Length != b.Ings.Length
+                || a.Slots.Length != b.Slots.Length || a.Ings.Length != a.Slots.Length)
+                return false;
+
+            for (int i = 0; i < a.Ings.Length; i++)
+            {
+                CraftingRecipeIngredient left = a.Ings[i];
+                CraftingRecipeIngredient right = b.Ings[i];
+                if (left == null || right == null
+                    || left.GetType() != typeof(CraftingRecipeIngredient)
+                    || right.GetType() != typeof(CraftingRecipeIngredient)
+                    || a.Slots[i] != b.Slots[i]
+                    || left.Type != right.Type
+                    || left.MatchingType != right.MatchingType
+                    || Math.Max(1, left.Quantity) != Math.Max(1, right.Quantity)
+                    || !string.Equals(CanonicalJsonObject(left.Attributes), CanonicalJsonObject(right.Attributes), StringComparison.Ordinal)
+                    // Name identifies an unresolved wildcard placeholder, but is immaterial after Exact resolution.
+                    || (left.MatchingType != EnumRecipeMatchType.Exact
+                        && !string.Equals(left.Name ?? string.Empty, right.Name ?? string.Empty, StringComparison.Ordinal)))
+                    return false;
+
+                try
+                {
+                    // Full ComplexTagCondition equality: different tag predicates must never be collapsed.
+                    if (!left.Tags.Equals(right.Tags)) return false;
+                }
+                catch { return false; }
+
+                if (left.MatchingType != EnumRecipeMatchType.Exact)
+                {
+                    if (!string.Equals(left.Code?.ToString() ?? string.Empty,
+                                       right.Code?.ToString() ?? string.Empty, StringComparison.Ordinal)
+                        || !SameVariantRestrictions(left.AllowedVariants, right.AllowedVariants)
+                        || !SameVariantRestrictions(left.SkipVariants, right.SkipVariants))
+                        return false;
+                }
+            }
+
+            return true;
+        }
+
+        static bool SameVariantRestrictions(string[] left, string[] right)
+        {
+            if (left == null || left.Length == 0) return right == null || right.Length == 0;
+            if (right == null || right.Length != left.Length) return false;
+            var leftCopy = (string[])left.Clone();
+            var rightCopy = (string[])right.Clone();
+            Array.Sort(leftCopy, StringComparer.Ordinal);
+            Array.Sort(rightCopy, StringComparer.Ordinal);
+            for (int i = 0; i < leftCopy.Length; i++)
+                if (!string.Equals(leftCopy[i], rightCopy[i], StringComparison.Ordinal)) return false;
+            return true;
+        }
+
         string BuildRecipeInputKey(CompactRecipe recipe)
         {
             if (recipe?.Recipe == null || recipe.Ings == null || recipe.Slots == null
@@ -3002,10 +4859,47 @@ namespace HandbookOpt
             GridRecipe gridRecipe = recipe.Recipe;
             var sb = new StringBuilder(256);
             AppendVariantKeyField(sb, gridRecipe.Shapeless ? "shapeless" : "shaped");
+            // Different source assets are separate manufacturing routes, not ALT clones.
+            string sourceRecipeName;
+            try { sourceRecipeName = gridRecipe.Name?.ToString(); }
+            catch { return null; }
+            if (string.IsNullOrWhiteSpace(sourceRecipeName)) return null;
+            AppendVariantKeyField(sb, sourceRecipeName);
+            // Respect the Handbook grouping contract and all recipe-level mod data.
+            // RecipeGroup intentionally prevents otherwise identical patterns from
+            // being merged across groups; GridRecipe.Attributes is opaque mod metadata.
+            AppendVariantKeyField(sb, gridRecipe.RecipeGroup.ToString(CultureInfo.InvariantCulture));
+            AppendVariantKeyField(sb, CanonicalJsonObject(gridRecipe.Attributes));
             // La identidad se basa en las celdas físicas efectivas (recipe.Slots), no
             // en Width/Height declarados: una receta 2x1 y otra 3x1 pueden ocupar las
             // mismas celdas en la cuadrícula 3x3 y no deben dejar una variante estática.
             AppendVariantKeyField(sb, recipe.RequiresTrait ?? string.Empty);
+            // Recipes sharing one grid pattern are not ALT-compatible when they copy or
+            // merge attributes from different ingredient IDs. Keep the source semantics
+            // in the input key; open/close crate recipes still group because both copy C.
+            AppendVariantKeyField(sb, gridRecipe.CopyAttributesFrom ?? string.Empty);
+            string[] mergeAttributeIds = gridRecipe.MergeAttributesFrom ?? Array.Empty<string>();
+            AppendVariantKeyField(sb, mergeAttributeIds.Length.ToString(CultureInfo.InvariantCulture));
+            for (int i = 0; i < mergeAttributeIds.Length; i++)
+                AppendVariantKeyField(sb, mergeAttributeIds[i] ?? string.Empty);
+
+            // One source can be expanded by the attribute-aware Available pipeline.
+            // More than one independent source cannot currently be previewed safely;
+            // keep it as its own recipe instead of combining it with an unrelated ALT.
+            var attributeSourceIds = new HashSet<string>(StringComparer.Ordinal);
+            if (!string.IsNullOrWhiteSpace(gridRecipe.CopyAttributesFrom))
+                attributeSourceIds.Add(gridRecipe.CopyAttributesFrom);
+            for (int i = 0; i < mergeAttributeIds.Length; i++)
+                if (!string.IsNullOrWhiteSpace(mergeAttributeIds[i])) attributeSourceIds.Add(mergeAttributeIds[i]);
+            if (attributeSourceIds.Count > 1) return null;
+
+            // Never merge a recipe whose output has a non-base crafting callback. The
+            // callback remains authoritative in the real crafting grid.
+            if (CraftCatalog.HasCustomCraftingOutputCallback(recipe.Output?.Collectible)) return null;
+
+            bool browsingAvailable = IsBrowsingAvailable();
+            string singleAttributeSourceId = attributeSourceIds.Count == 1
+                ? GetOnlyAttributeSourceId(attributeSourceIds) : null;
 
             var ingredientKeys = new List<string>(recipe.Ings.Length);
             for (int i = 0; i < recipe.Ings.Length; i++)
@@ -3013,13 +4907,9 @@ namespace HandbookOpt
                 CraftingRecipeIngredient ingredient = recipe.Ings[i];
                 if (ingredient == null || ingredient.GetType() != typeof(CraftingRecipeIngredient)) return null;
 
-                try
-                {
-                    // Las condiciones de tags usan un comparador complejo del juego. Si no
-                    // podemos expresar su semántica exactamente, dejamos esa receta aparte.
-                    if (!ingredient.Tags.IsEmpty) return null;
-                }
-                catch { return null; }
+                // Preserve the complete all/any/none tag predicate in the ALT identity.
+                // If the game cannot serialize it, fail closed instead of merging recipes.
+                if (!TryCanonicalTagCondition(ingredient.Tags, out string canonicalTags)) return null;
 
                 string code;
                 try
@@ -3064,6 +4954,33 @@ namespace HandbookOpt
                 // agrupan también estas variantes; al hacer clic se usa la receta real,
                 // por lo que el servidor conserva su consumo/devolución específico.
                 AppendVariantKeyField(ik, attributes);
+                AppendVariantKeyField(ik, canonicalTags);
+                // RecipeAttributes can alter ingredient matching/processing semantics and
+                // must not be silently mixed with an otherwise identical ALT pattern.
+                AppendVariantKeyField(ik, CanonicalJsonObject(ingredient.RecipeAttributes));
+
+                // ResolvedItemStack can carry effective attributes not represented by the
+                // pattern JSON (e.g. a stateful exact ingredient). Include its full stack
+                // identity so same-code but different objects never collapse. The single
+                // Copy/Merge source is the sole exception while browsing Available: that
+                // pipeline expands it into separate per-attribute rows and must see both
+                // closed/open inputs to form the same wood family.
+                bool isExpandedAttributeSource = browsingAvailable
+                    && !string.IsNullOrWhiteSpace(singleAttributeSourceId)
+                    && string.Equals(ingredient.Id, singleAttributeSourceId, StringComparison.Ordinal);
+                if (ingredient.MatchingType == EnumRecipeMatchType.Exact && !isExpandedAttributeSource)
+                {
+                    ItemStack resolvedStack = ingredient.ResolvedItemStack;
+                    if (resolvedStack?.Collectible == null) return null;
+                    ItemStack normalizedStack = resolvedStack.Clone();
+                    normalizedStack.StackSize = 1;
+                    if (!TryBuildStableItemStackIdentity(normalizedStack, out string resolvedIdentity)) return null;
+                    AppendVariantKeyField(ik, resolvedIdentity);
+                }
+                else if (isExpandedAttributeSource)
+                {
+                    AppendVariantKeyField(ik, "<available-attribute-source-expanded>");
+                }
 
                 if (!gridRecipe.Shapeless)
                     ingredientKeys.Add(recipe.Slots[i].ToString(CultureInfo.InvariantCulture) + "=" + ik.ToString());
@@ -3076,6 +4993,13 @@ namespace HandbookOpt
             if (gridRecipe.Shapeless) ingredientKeys.Sort(StringComparer.Ordinal);
             for (int i = 0; i < ingredientKeys.Count; i++) AppendVariantKeyField(sb, ingredientKeys[i]);
             return sb.ToString();
+        }
+
+        static string GetOnlyAttributeSourceId(HashSet<string> sourceIds)
+        {
+            if (sourceIds == null || sourceIds.Count != 1) return null;
+            foreach (string id in sourceIds) return id;
+            return null;
         }
 
         static void AppendVariantKeyField(StringBuilder builder, string value)
@@ -3114,6 +5038,9 @@ namespace HandbookOpt
                     string rightReturn = ReturnedStackKey(ri?.ReturnedStack);
                     if (!string.Equals(leftReturn, rightReturn, StringComparison.Ordinal)) return false;
                     if (li == null || ri == null) return false;
+                    // Los clones de tier solo son duplicados si el predicado Tags completo
+                    // coincide; una regla distinta debe conservar su propia receta.
+                    if (!li.Tags.Equals(ri.Tags)) return false;
                     // Ahora estos campos no separan grupos (son efectos de crafteo,
                     // no identidad del ingrediente aceptado), pero sí deben impedir
                     // eliminar una segunda receta como duplicado cuando el resultado
@@ -3129,6 +5056,32 @@ namespace HandbookOpt
             catch { return false; }
         }
 
+        static bool TryCanonicalTagCondition(ComplexTagCondition<TagSet> condition, out string canonical)
+        {
+            canonical = string.Empty;
+            try
+            {
+                if (condition.IsEmpty) return true;
+
+                // Usar el serializador del juego conserva los grupos all/any/none completos.
+                // Si no se puede serializar, se deja la receta sin agrupar.
+                using (var stream = new System.IO.MemoryStream())
+                {
+                    using (var writer = new System.IO.BinaryWriter(stream, Encoding.UTF8, true))
+                    {
+                        condition.ToBytes(writer);
+                    }
+                    canonical = Convert.ToBase64String(stream.ToArray());
+                }
+                return true;
+            }
+            catch
+            {
+                canonical = string.Empty;
+                return false;
+            }
+        }
+
         static string ReturnedStackKey(JsonItemStack stack)
         {
             if (stack == null) return string.Empty;
@@ -3142,7 +5095,7 @@ namespace HandbookOpt
             catch { return "<unresolved-return-stack>"; }
         }
 
-        static string CanonicalJsonObject(JsonObject value)
+        internal static string CanonicalJsonObject(JsonObject value)
         {
             try
             {
@@ -3171,11 +5124,31 @@ namespace HandbookOpt
             catch { return false; }
         }
 
+        static bool TryBuildStableItemStackIdentity(ItemStack stack, out string identity)
+        {
+            identity = null;
+            if (stack?.Collectible == null) return false;
+            try
+            {
+                identity = Convert.ToBase64String(stack.ToBytes());
+                return !string.IsNullOrEmpty(identity);
+            }
+            catch
+            {
+                identity = null;
+                return false;
+            }
+        }
+
         static string RecipeVariantInfoText(CompactRecipe recipe, RecipeVariantDisplayGroup group)
         {
-            if (group == null || group.RecipeIndexes.Count < 2)
-                return recipe?.Name ?? string.Empty;
-            return (recipe?.Name ?? string.Empty) + "\n" + HandbookOptLang.Get(
+            int activeRecipeIndex = group != null && group.ActiveVariantIndex >= 0
+                && group.ActiveVariantIndex < group.RecipeIndexes.Count
+                ? group.RecipeIndexes[group.ActiveVariantIndex] : -1;
+            ItemStack visibleOutput = GetAttributeAwareDisplayOutput(recipe, group, activeRecipeIndex);
+            string visibleName = SafeRecipeOutputName(visibleOutput);
+            if (group == null || group.RecipeIndexes.Count < 2) return visibleName;
+            return visibleName + "\n" + HandbookOptLang.Get(
                 "recipe-variants-info", group.ActiveVariantIndex + 1, group.RecipeIndexes.Count);
         }
 
@@ -3242,11 +5215,13 @@ namespace HandbookOpt
                 group.NextSlideAt = now + RecipeVariantSlideIntervalMs;
                 try
                 {
-                    if (group.DisplaySlot != null) group.DisplaySlot.Itemstack = recipe.Output?.Clone();
+                    ItemStack visibleOutput = GetAttributeAwareDisplayOutput(recipe, group, recipeIndex);
+                    if (visibleOutput?.Collectible == null) visibleOutput = recipe.Output;
+                    if (group.DisplaySlot != null) group.DisplaySlot.Itemstack = visibleOutput?.Clone();
                     if (group.VisibleSkill != null)
                     {
-                        group.VisibleSkill.Code = recipe.Output?.Collectible?.Code;
-                        group.VisibleSkill.Name = recipe.Name + " · " + HandbookOptLang.Get("recipe-variants-info-short",
+                        group.VisibleSkill.Code = visibleOutput?.Collectible?.Code;
+                        group.VisibleSkill.Name = SafeRecipeOutputName(visibleOutput) + " · " + HandbookOptLang.Get("recipe-variants-info-short",
                             group.ActiveVariantIndex + 1, group.RecipeIndexes.Count);
                     }
                 }
@@ -3268,6 +5243,7 @@ namespace HandbookOpt
             Samples.Clear();
             AddInv(map, GetInv("backpack"));
             AddInv(map, GetInv("hotbar"));
+            AddOpenStorageInventories(map);
             var craft = GetInv("craftinggrid");
             if (craft != null)
             {
@@ -3277,12 +5253,192 @@ namespace HandbookOpt
             return map;
         }
 
+        Dictionary<int, int> CountOwnedCached()
+        {
+            string signature = lastInventorySignature;
+            if (signature == null)
+            {
+                try { signature = BuildInventorySignature(); }
+                catch { signature = string.Empty; }
+            }
+
+            IWorldAccessor world = capi?.World;
+            if (ownedCountsCache != null
+                && ReferenceEquals(ownedCountsCacheWorld, world)
+                && string.Equals(ownedCountsCacheSignature, signature, StringComparison.Ordinal))
+            {
+                // Samples es parte del contexto de HowMany/MaxFit para recetas wildcard.
+                // Restaurar buckets coherentes con los contadores evita un recorrido nuevo
+                // por inventario y evita que CountAvailableForAdditional deje muestras ajenas.
+                Samples = CopySampleBuckets(ownedSamplesCache);
+                return ownedCountsCache;
+            }
+
+            Dictionary<int, int> counts = CountOwned();
+            visibleCraftabilityCache.Clear();
+            ownedCountsCache = counts;
+            ownedSamplesCache = CopySampleBuckets(Samples);
+            ownedCountsCacheSignature = signature;
+            ownedCountsCacheWorld = world;
+            return ownedCountsCache;
+        }
+
+        List<AvailableRecipeMatch> GetAvailableRecipeMatchesCached(Dictionary<int, int> counts)
+        {
+            IList<CompactRecipe> catalog = CraftCatalog.Recipes;
+            IWorldAccessor world = capi?.World;
+            string signature = ownedCountsCacheSignature ?? lastInventorySignature ?? string.Empty;
+
+            if (ReferenceEquals(availableRecipeMatchesCacheCatalog, catalog)
+                && ReferenceEquals(availableRecipeMatchesCacheWorld, world)
+                && string.Equals(availableRecipeMatchesCacheSignature, signature, StringComparison.Ordinal))
+                return availableRecipeMatchesCache;
+
+            availableRecipeMatchesCache.Clear();
+            availableFullBatchCountCache.Clear();
+
+            // Un ingrediente exacto presente descubre todas las recetas que lo usan.
+            // Las recetas sin ningún ancla exacta se recorren desde WildcardOnly completo.
+            // No existe límite de 6.000 (ni otro corte por orden de registro).
+            var candidateSet = new HashSet<int>();
+            foreach (KeyValuePair<int, int> entry in counts)
+            {
+                if (entry.Value <= 0
+                    || !CraftCatalog.ByExactId.TryGetValue(entry.Key, out List<int> bucket))
+                    continue;
+                for (int i = 0; i < bucket.Count; i++)
+                    candidateSet.Add(bucket[i]);
+            }
+
+            List<int> fallback = CraftCatalog.WildcardOnly;
+            for (int i = 0; i < fallback.Count; i++)
+                candidateSet.Add(fallback[i]);
+
+            // Mantener el orden original de registro para que la paginación sea estable.
+            var orderedCandidates = new List<int>(candidateSet);
+            orderedCandidates.Sort();
+            for (int i = 0; i < orderedCandidates.Count; i++)
+            {
+                int recipeIndex = orderedCandidates[i];
+                if (recipeIndex < 0 || recipeIndex >= catalog.Count) continue;
+                CompactRecipe recipe = catalog[recipeIndex];
+                if (recipe == null) continue;
+
+                int batches;
+                try
+                {
+                    batches = HowMany(recipe, counts, false);
+                    // HowMany confirma una tanda wildcard; MaxFit comprueba además que
+                    // la tanda puede ocupar la cuadrícula real.
+                    if (batches > 0 && HasWildcardIngredients(recipe))
+                        batches = Math.Min(batches, MaxFit(recipe, batches));
+                }
+                catch
+                {
+                    // Una receta defectuosa de un mod no debe abortar el índice completo.
+                    batches = 0;
+                }
+
+                if (batches <= 0) continue;
+                availableRecipeMatchesCache.Add(new AvailableRecipeMatch
+                {
+                    RecipeIndex = recipeIndex,
+                    Batches = batches
+                });
+            }
+
+            availableRecipeMatchesCacheCatalog = catalog;
+            availableRecipeMatchesCacheWorld = world;
+            availableRecipeMatchesCacheSignature = signature;
+            return availableRecipeMatchesCache;
+        }
+
+        static bool HasWildcardIngredients(CompactRecipe recipe)
+        {
+            if (recipe?.Wild == null) return false;
+            for (int i = 0; i < recipe.Wild.Length; i++)
+                if (recipe.Wild[i]) return true;
+            return false;
+        }
+
+        int GetFullAvailableBatchCount(int recipeIndex, CompactRecipe recipe, Dictionary<int, int> counts)
+        {
+            if (recipe == null || counts == null) return 0;
+            if (availableFullBatchCountCache.TryGetValue(recipeIndex, out int cached)) return cached;
+
+            int result;
+            try { result = HowMany(recipe, counts, true); }
+            catch { result = 0; }
+            availableFullBatchCountCache[recipeIndex] = result;
+            return result;
+        }
+
+        void RefreshVisibleAvailableBatchCounts()
+        {
+            if (IsBrowsingRecipeCatalog() || matches.Count == 0 || !HandbookOptMod.IndexReady) return;
+            Dictionary<int, int> counts = CountOwnedCached();
+            int from = Math.Max(0, page * PageSize);
+            int to = Math.Min(matches.Count, from + PageSize);
+            for (int absoluteIndex = from; absoluteIndex < to; absoluteIndex++)
+            {
+                int recipeIndex = matches[absoluteIndex];
+                if (recipeIndex < 0 || recipeIndex >= CraftCatalog.Recipes.Count) continue;
+                CompactRecipe recipe = CraftCatalog.Recipes[recipeIndex];
+                RecipeVariantDisplayGroup group = absoluteIndex < matchVariantGroups.Count
+                    ? matchVariantGroups[absoluteIndex] : null;
+                if (group != null && group.AttributeInputAvailableCountsByRecipe.TryGetValue(recipeIndex, out int attributeInputCount))
+                {
+                    group.AttributeOutputPreviews.TryGetValue(recipeIndex, out ItemStack expectedAttributeOutput);
+                    int attributeCount = CalculateAttributeVariantBatchCount(recipeIndex, attributeInputCount,
+                        expectedAttributeOutput, counts);
+                    times[absoluteIndex] = attributeCount;
+                    group.TimesByRecipe[recipeIndex] = attributeCount;
+                    continue;
+                }
+                if (!HasWildcardIngredients(recipe)) continue;
+
+                int fullCount = GetFullAvailableBatchCount(recipeIndex, recipe, counts);
+                times[absoluteIndex] = fullCount;
+                if (group != null) group.TimesByRecipe[recipeIndex] = fullCount;
+            }
+        }
+
+        void InvalidateOwnedCountsCache()
+        {
+            visibleCraftabilityCache.Clear();
+            ownedCountsCache = null;
+            ownedSamplesCache = null;
+            ownedCountsCacheSignature = null;
+            ownedCountsCacheWorld = null;
+            availableRecipeMatchesCache.Clear();
+            availableFullBatchCountCache.Clear();
+            availableRecipeMatchesCacheCatalog = null;
+            availableRecipeMatchesCacheWorld = null;
+            availableRecipeMatchesCacheSignature = null;
+        }
+
+        static Dictionary<int, List<ItemStack>> CopySampleBuckets(Dictionary<int, List<ItemStack>> source)
+        {
+            var copy = new Dictionary<int, List<ItemStack>>(source?.Count ?? 0);
+            if (source == null) return copy;
+            foreach (KeyValuePair<int, List<ItemStack>> pair in source)
+                copy[pair.Key] = pair.Value == null ? new List<ItemStack>() : new List<ItemStack>(pair.Value);
+            return copy;
+        }
+
+        int CalculateTooltipBatches(CompactRecipe recipe, Dictionary<int, int> counts)
+        {
+            int possible = HowMany(recipe, counts, true);
+            return possible > 0 ? Math.Min(possible, MaxFit(recipe, possible)) : 0;
+        }
+
         Dictionary<int, int> CountAvailableForAdditional(CompactRecipe rec, IInventory craft)
         {
             var map = new Dictionary<int, int>(64);
             Samples.Clear();
             AddInv(map, GetInv("backpack"));
             AddInv(map, GetInv("hotbar"));
+            AddOpenStorageInventories(map);
 
             // No sumar los consumibles ya colocados: el clic ha de aportar materiales
             // nuevos desde el inventario. Una herramienta reutilizable ya puesta sí
@@ -3308,6 +5464,59 @@ namespace HandbookOpt
         {
             if (inv == null) return;
             for (int i = 0; i < inv.Count; i++) AddSlot(map, inv[i]);
+        }
+
+        void AddOpenStorageInventories(Dictionary<int, int> map)
+        {
+            if (!HandbookOptMod.Config.OpenStorageInventories) return;
+            List<IInventory> storages = OpenStorageInventoryProvider.GetOpenStorages(capi);
+            for (int i = 0; i < storages.Count; i++)
+            {
+                IInventory storage = storages[i];
+                if (storage == null) continue;
+                for (int slotIndex = 0; slotIndex < storage.Count; slotIndex++)
+                {
+                    ItemSlot slot = storage[slotIndex];
+                    if (!CanTakeFromSourceSlot(slot)) continue;
+                    AddSlot(map, slot);
+                }
+            }
+        }
+
+        static bool CanTakeFromSourceSlot(ItemSlot slot)
+        {
+            if (slot?.Itemstack == null || slot.StackSize <= 0) return false;
+            try { return slot.CanTake(); }
+            catch { return false; }
+        }
+
+        List<IInventory> GetMaterialSourceInventories()
+        {
+            var sources = new List<IInventory>(4);
+            IInventory backpack = GetInv("backpack");
+            IInventory hotbar = GetInv("hotbar");
+            if (backpack != null) sources.Add(backpack);
+            if (hotbar != null && !ReferenceEquals(hotbar, backpack)) sources.Add(hotbar);
+
+            if (HandbookOptMod.Config.OpenStorageInventories)
+            {
+                List<IInventory> storages = OpenStorageInventoryProvider.GetOpenStorages(capi);
+                for (int i = 0; i < storages.Count; i++)
+                {
+                    IInventory storage = storages[i];
+                    bool duplicate = false;
+                    for (int n = 0; n < sources.Count; n++)
+                    {
+                        if (ReferenceEquals(sources[n], storage))
+                        {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                    if (!duplicate) sources.Add(storage);
+                }
+            }
+            return sources;
         }
 
         static void AddSlot(Dictionary<int, int> map, ItemSlot slot)
@@ -3602,6 +5811,234 @@ namespace HandbookOpt
             }
         }
 
+        void BuildVisibleRecipeItems()
+        {
+            // Keep the same List<SkillItem> instance supplied to GuiElementSkillItemGrid.
+            // The live grid reads it during rendering; replacing its contents updates the page.
+            DisposeShown();
+            RefreshVisibleAvailableBatchCounts();
+            int from = page * PageSize;
+            int take = Math.Min(PageSize, Math.Max(0, matches.Count - from));
+            bool catalogMode = IsBrowsingRecipeCatalog();
+            if (catalogMode) EnsureUnavailableRecipeTexture();
+            bool anyVisibleVariants = false;
+            for (int i = from; i < from + take && i < matchVariantGroups.Count; i++)
+            {
+                if (matchVariantGroups[i]?.RecipeIndexes.Count > 1) { anyVisibleVariants = true; break; }
+            }
+            if (anyVisibleVariants) EnsureRecipeVariantsBadgeTexture();
+            // Solo calcular la disponibilidad de los 24 iconos visibles. Evaluar miles
+            // de recetas a la vez ralentizaría cada cambio de filtro.
+            Dictionary<int, int> ownedForHighlight = catalogMode && take > 0 && HandbookOptMod.IndexReady
+                ? CountOwnedCached()
+                : null;
+
+            for (int i = 0; i < take; i++)
+            {
+                int mi = from + i;
+                var rec = CraftCatalog.Recipes[matches[mi]];
+                RecipeVariantDisplayGroup displayGroup = mi < matchVariantGroups.Count
+                    ? matchVariantGroups[mi]
+                    : null;
+                int n = times[mi];
+                bool isCraftable = n > 0;
+                if (catalogMode && ownedForHighlight != null)
+                {
+                    int recipeIndex = matches[mi];
+                    if (!visibleCraftabilityCache.TryGetValue(recipeIndex, out isCraftable))
+                    {
+                        int possible = HowMany(rec, ownedForHighlight, false);
+                        isCraftable = possible > 0 && MaxFit(rec, possible) > 0;
+                        visibleCraftabilityCache[recipeIndex] = isCraftable;
+                    }
+                }
+                shownCraftable.Add(isCraftable);
+                ItemStack visibleOutput = GetAttributeAwareDisplayOutput(rec, displayGroup, matches[mi]);
+                if (visibleOutput?.Collectible == null) visibleOutput = rec.Output;
+                var dummy = new DummySlot(visibleOutput.Clone());
+                if (displayGroup != null)
+                {
+                    displayGroup.DisplaySlot = dummy;
+                    displayGroup.VisibleSkill = null;
+                    displayGroup.NextSlideAt = 0;
+                    displayGroup.RemainingWhenPaused = 0;
+                    displayGroup.IsPaused = false;
+                }
+                bool hasOutputVariants = displayGroup != null && displayGroup.RecipeIndexes.Count > 1;
+                bool dimUnavailable = catalogMode && !isCraftable;
+                var skill = new SkillItem
+                {
+                    Code = visibleOutput.Collectible.Code,
+                    // Use the concrete resolved stack name so oak/birch/maple crates remain distinct.
+                    Name = hasOutputVariants
+                        ? SafeRecipeOutputName(visibleOutput) + " · " + HandbookOptLang.Get("recipe-variants-info-short", displayGroup.ActiveVariantIndex + 1, displayGroup.RecipeIndexes.Count)
+                        : SafeRecipeOutputName(visibleOutput),
+                    Data = isCraftable,
+                    RenderHandler = (code, dt2, px, py) =>
+                    {
+                        float size = (float)GuiElement.scaled(32);
+                        float tileSize = (float)GuiElement.scaled(GuiElementPassiveItemSlot.unscaledSlotSize);
+                        DummySlot currentSlot = displayGroup?.DisplaySlot ?? dummy;
+                        // Renderizar las salidas con el mismo callback y las mismas
+                        // convenciones de tamaño/profundidad que usa el Handbook vanilla.
+                        // OnHandbookRecipeRender aplica internamente el factor 0.58 y
+                        // distribuye el dibujo a los CollectibleBehaviors (incluido ARL).
+                        // Pasar el tamaño visible dividido por 0.58 evita reducir el icono;
+                        // usar la profundidad vanilla evita que partes del modelo queden
+                        // detrás del fondo o del recorte de la celda.
+                        // Profundidad baja y fija: el menú desplegable de mods y otras ventanas
+                        // deben dibujarse por delante de la cuadrícula.
+                        float itemZ = 80f;
+                        float overlayZ = 96f;
+                        double centerX = px + size * 0.55;
+                        double centerY = py + size * 0.55;
+                        float fitted = size;
+                        try
+                        {
+                            CollectibleObject collectible = currentSlot?.Itemstack?.Collectible;
+                            HandbookRenderMode mode = collectible == null
+                                ? null
+                                : HandbookRenderModes.GetValue(collectible, InspectHandbookRenderMode);
+                            float excess = 1f;
+                            if (mode != null && mode.Custom && mode.ExcessScale > 1f)
+                                excess = mode.ExcessScale;
+                            fitted = size / excess;
+
+                            // Mantener la receta concreta activa del carrusel para el renderizado
+                            // personalizado. Esta selección solo afecta al dibujo del icono.
+                            GridRecipe renderRecipe = rec?.Recipe;
+                            if (mi >= 0 && mi < matches.Count)
+                            {
+                                int activeRecipeIndex = matches[mi];
+                                if (activeRecipeIndex >= 0 && activeRecipeIndex < CraftCatalog.Recipes.Count)
+                                    renderRecipe = CraftCatalog.Recipes[activeRecipeIndex]?.Recipe ?? renderRecipe;
+                            }
+
+                            if (collectible != null && renderRecipe != null && mode != null && mode.Custom)
+                            {
+                                int originalStackSize = currentSlot?.Itemstack?.StackSize ?? 1;
+                                try
+                                {
+                                    if (currentSlot?.Itemstack != null) currentSlot.Itemstack.StackSize = 1;
+                                    // OnHandbookRecipeRender multiplica otra vez por 0.58.
+                                    collectible.OnHandbookRecipeRender(capi, renderRecipe, currentSlot,
+                                        centerX, centerY, itemZ, fitted / 0.58f);
+                                }
+                                finally
+                                {
+                                    if (currentSlot?.Itemstack != null) currentSlot.Itemstack.StackSize = originalStackSize;
+                                }
+                            }
+                            else if (currentSlot != null)
+                            {
+                                capi.Render.RenderItemstackToGui(currentSlot, centerX, centerY, itemZ,
+                                    fitted, ColorUtil.WhiteArgb, true, false, false);
+                            }
+                        }
+                        catch
+                        {
+                            try
+                            {
+                                if (currentSlot != null)
+                                    capi.Render.RenderItemstackToGui(currentSlot, centerX, centerY, itemZ, fitted, ColorUtil.WhiteArgb, true, false, false);
+                            }
+                            catch { /* un icono sin modelo no debe romper la cuadrícula */ }
+                        }
+
+                        // En el catálogo de mods se oscurecen las recetas que no pueden
+                        // fabricarse con el inventario actual. El degradado se dibuja
+                        // por encima del icono para atenuar tanto el fondo como el objeto.
+                        // La pestaña "Disponibles" conserva el aspecto nativo.
+                        if (dimUnavailable && unavailableRecipeTexture != null && unavailableRecipeTexture.TextureId > 0)
+                        {
+                            capi.Render.Render2DTexturePremultipliedAlpha(
+                                unavailableRecipeTexture.TextureId, px - 1, py - 1, tileSize, tileSize, overlayZ);
+                        }
+
+                        // Insignia visible: this one tile rotates between distinct output recipes.
+                        if (hasOutputVariants && recipeVariantsBadgeTexture != null && recipeVariantsBadgeTexture.TextureId > 0)
+                        {
+                            // Tiny yellow corner triangle: marks variant tiles without
+                            // covering the output icon or changing the carousel behavior.
+                            float badgeW = (float)GuiElement.scaled(14);
+                            float badgeH = (float)GuiElement.scaled(14);
+                            capi.Render.Render2DTexturePremultipliedAlpha(
+                                recipeVariantsBadgeTexture.TextureId,
+                                px + tileSize - badgeW + 1,
+                                py + 1,
+                                badgeW, badgeH, overlayZ + 4f);
+                        }
+                    }
+                };
+                if (displayGroup != null) displayGroup.VisibleSkill = skill;
+                shown.Add(skill);
+            }
+
+        }
+
+        void GetPickerHintLines(out string firstLine, out string lastLine)
+        {
+            bool catalogMode = IsBrowsingRecipeCatalog();
+            string hintText = IsBrowsingIngredientRecipes()
+                ? HandbookOptLang.Get("ingredient-search-hint", ReverseSearchIngredientName())
+                : catalogMode
+                    ? HandbookOptLang.Get("recipe-catalog-hint")
+                    : HandbookOptLang.Get("available-recipes-hint");
+            string[] hintLines = (hintText ?? string.Empty).Split(new[] { '\n' }, 2);
+            firstLine = hintLines.Length > 0 ? hintLines[0] : string.Empty;
+            lastLine = hintLines.Length > 1 ? hintLines[1] : string.Empty;
+        }
+
+        bool ModFilterOptionsMatchComposed()
+        {
+            if (composedModFilterValues == null || composedModFilterNames == null
+                || modFilterValues == null || modFilterNames == null
+                || composedModFilterValues.Length != modFilterValues.Length
+                || composedModFilterNames.Length != modFilterNames.Length) return false;
+
+            for (int i = 0; i < modFilterValues.Length; i++)
+            {
+                if (!string.Equals(composedModFilterValues[i], modFilterValues[i], StringComparison.Ordinal)
+                    || !string.Equals(composedModFilterNames[i], modFilterNames[i], StringComparison.Ordinal)) return false;
+            }
+            return true;
+        }
+
+        bool RefreshVisiblePageInPlace(bool dropdownSelectionAlreadyApplied = false)
+        {
+            if (!IsOpened() || SingleComposer == null || IsCreativeInventoryOpen() || IsModFilterPopupOpen()) return false;
+            if (!ModFilterOptionsMatchComposed()) return false;
+            if (!dropdownSelectionAlreadyApplied
+                && !string.Equals(composedSelectedModFilter, selectedModFilter, StringComparison.OrdinalIgnoreCase)) return false;
+
+            GuiElementSkillItemGrid grid;
+            try { grid = SingleComposer.GetSkillItemGrid("recipes"); }
+            catch { grid = null; }
+            if (grid == null) return false;
+
+            try
+            {
+                hoverTooltip?.Clear();
+                hoveredRecipeMatchIndex = -1;
+                BuildVisibleRecipeItems();
+                grid.selectedIndex = -1;
+
+                SingleComposer.GetDynamicText("info")?.SetNewText(GetStatusInfoText());
+                GetPickerHintLines(out string firstLine, out string lastLine);
+                SingleComposer.GetDynamicText("hintFirst")?.SetNewText(firstLine);
+                SingleComposer.GetDynamicText("hintLast")?.SetNewText(lastLine);
+
+                composedSelectedModFilter = selectedModFilter;
+                return true;
+            }
+            catch (Exception e)
+            {
+                try { capi?.Logger?.Warning("[HandbookOpt] No se pudo actualizar la página de recetas en el compositor existente; se reconstruirá la interfaz: {0}", e.GetBaseException().Message); }
+                catch { }
+                return false;
+            }
+        }
+
         void ComposeAndOpen()
         {
             // No enfocar automáticamente el buscador al abrir la ventana (la tecla E
@@ -3627,7 +6064,6 @@ namespace HandbookOpt
 
             hoverTooltip?.Clear();
             hoveredRecipeMatchIndex = -1;
-            DisposeShown();
 
             var invDlg = FindInventoryDialog();
             double slot = GuiElementPassiveItemSlot.unscaledSlotSize + GuiElementItemSlotGrid.unscaledSlotPadding;
@@ -3691,104 +6127,14 @@ namespace HandbookOpt
             ElementBounds hintFirstB = ElementBounds.Fixed(10, dlgH - bottomExtension - 51, dlgW - 20, 18);
             ElementBounds hintLastB = ElementBounds.Fixed(10, dlgH - bottomExtension - 29, dlgW - 20, 20);
 
-            int from = page * PageSize;
-            shown = new List<SkillItem>();
-            shownCraftable = new List<bool>();
-            int take = Math.Min(PageSize, Math.Max(0, matches.Count - from));
-            bool catalogMode = IsBrowsingRecipeCatalog();
-            if (catalogMode) EnsureUnavailableRecipeTexture();
-            bool anyVisibleVariants = false;
-            for (int i = from; i < from + take && i < matchVariantGroups.Count; i++)
-            {
-                if (matchVariantGroups[i]?.RecipeIndexes.Count > 1) { anyVisibleVariants = true; break; }
-            }
-            if (anyVisibleVariants) EnsureRecipeVariantsBadgeTexture();
-            // Solo calcular la disponibilidad de los 24 iconos visibles. Evaluar miles
-            // de recetas a la vez ralentizaría cada cambio de filtro.
-            Dictionary<int, int> ownedForHighlight = catalogMode && take > 0 && HandbookOptMod.IndexReady
-                ? CountOwned()
-                : null;
-
-            for (int i = 0; i < take; i++)
-            {
-                int mi = from + i;
-                var rec = CraftCatalog.Recipes[matches[mi]];
-                RecipeVariantDisplayGroup displayGroup = mi < matchVariantGroups.Count
-                    ? matchVariantGroups[mi]
-                    : null;
-                int n = times[mi];
-                bool isCraftable = n > 0;
-                if (catalogMode && ownedForHighlight != null)
-                {
-                    int possible = HowMany(rec, ownedForHighlight, false);
-                    isCraftable = possible > 0 && MaxFit(rec, possible) > 0;
-                }
-                shownCraftable.Add(isCraftable);
-                var dummy = new DummySlot(rec.Output.Clone());
-                if (displayGroup != null)
-                {
-                    displayGroup.DisplaySlot = dummy;
-                    displayGroup.VisibleSkill = null;
-                    displayGroup.NextSlideAt = 0;
-                    displayGroup.RemainingWhenPaused = 0;
-                    displayGroup.IsPaused = false;
-                }
-                bool hasOutputVariants = displayGroup != null && displayGroup.RecipeIndexes.Count > 1;
-                bool dimUnavailable = catalogMode && !isCraftable;
-                var skill = new SkillItem
-                {
-                    Code = rec.Output.Collectible.Code,
-                    // El nombre también anuncia la variante activa cuando el tooltip estándar aparece.
-                    Name = hasOutputVariants
-                        ? rec.Name + " · " + HandbookOptLang.Get("recipe-variants-info-short", displayGroup.ActiveVariantIndex + 1, displayGroup.RecipeIndexes.Count)
-                        : rec.Name,
-                    Data = isCraftable,
-                    RenderHandler = (code, dt2, px, py) =>
-                    {
-                        float size = (float)GuiElement.scaled(32);
-                        float tileSize = (float)GuiElement.scaled(GuiElementPassiveItemSlot.unscaledSlotSize);
-                        DummySlot currentSlot = displayGroup?.DisplaySlot ?? dummy;
-                        capi.Render.RenderItemstackToGui(currentSlot, px + size * 0.55, py + size * 0.55, 80, size, ColorUtil.WhiteArgb, true, false, false);
-
-                        // En el catálogo de mods se oscurecen las recetas que no pueden
-                        // fabricarse con el inventario actual. El degradado se dibuja
-                        // por encima del icono para atenuar tanto el fondo como el objeto.
-                        // La pestaña "Disponibles" conserva el aspecto nativo.
-                        if (dimUnavailable && unavailableRecipeTexture != null && unavailableRecipeTexture.TextureId > 0)
-                        {
-                            capi.Render.Render2DTexturePremultipliedAlpha(
-                                unavailableRecipeTexture.TextureId, px - 1, py - 1, tileSize, tileSize, 90f);
-                        }
-
-                        // Insignia visible: this one tile rotates between distinct output recipes.
-                        if (hasOutputVariants && recipeVariantsBadgeTexture != null && recipeVariantsBadgeTexture.TextureId > 0)
-                        {
-                            // Tiny yellow corner triangle: marks variant tiles without
-                            // covering the output icon or changing the carousel behavior.
-                            float badgeW = (float)GuiElement.scaled(14);
-                            float badgeH = (float)GuiElement.scaled(14);
-                            capi.Render.Render2DTexturePremultipliedAlpha(
-                                recipeVariantsBadgeTexture.TextureId,
-                                px + tileSize - badgeW + 1,
-                                py + 1,
-                                badgeW, badgeH, 95f);
-                        }
-                    }
-                };
-                if (displayGroup != null) displayGroup.VisibleSkill = skill;
-                shown.Add(skill);
-            }
+            BuildVisibleRecipeItems();
 
             string info = GetStatusInfoText();
 
-            string hintText = IsBrowsingIngredientRecipes()
-                ? HandbookOptLang.Get("ingredient-search-hint", ReverseSearchIngredientName())
-                : catalogMode
-                    ? HandbookOptLang.Get("recipe-catalog-hint")
-                    : HandbookOptLang.Get("available-recipes-hint");
-            string[] hintLines = (hintText ?? string.Empty).Split(new[] { '\n' }, 2);
-            string hintFirstLine = hintLines.Length > 0 ? hintLines[0] : string.Empty;
-            string hintLastLine = hintLines.Length > 1 ? hintLines[1] : string.Empty;
+            // BuildVisibleRecipeItems() owns its catalogMode local. Reuse the same
+            // hint helper used by in-place refresh so the initial composition has
+            // the correct mode-specific text without referencing another method's local.
+            GetPickerHintLines(out string hintFirstLine, out string hintLastLine);
 
             SingleComposer?.Dispose();
             GuiComposer composer = capi.Gui.CreateCompo("handbookopt-picker", dialogBounds)
@@ -3809,8 +6155,8 @@ namespace HandbookOpt
                 .AddSmallButton("<", OnPrev, prevB)
                 .AddSmallButton(">", OnNext, nextB)
                 .AddDynamicText(info, CairoFont.WhiteDetailText(), infoB, "info")
-                .AddStaticText(hintFirstLine, CairoFont.WhiteDetailText(), hintFirstB)
-                .AddStaticText(hintLastLine, CairoFont.WhiteDetailText(), hintLastB)
+                .AddDynamicText(hintFirstLine, CairoFont.WhiteDetailText(), hintFirstB, "hintFirst")
+                .AddDynamicText(hintLastLine, CairoFont.WhiteDetailText(), hintLastB, "hintLast")
                 .Compose(preserveSearchFocus);
 
             try
@@ -3827,6 +6173,10 @@ namespace HandbookOpt
                 grid.OnSlotOver = OnOver;
             }
             catch { /* la grilla vacía sigue usable */ }
+
+            composedModFilterValues = modFilterValues == null ? null : (string[])modFilterValues.Clone();
+            composedModFilterNames = modFilterNames == null ? null : (string[])modFilterNames.Clone();
+            composedSelectedModFilter = selectedModFilter;
 
             if (!IsOpened()) TryOpen();
             if (IsOpened()) HandbookOptPauseController.DialogOpened(this, capi);
@@ -3869,10 +6219,13 @@ namespace HandbookOpt
             var rec = CraftCatalog.Recipes[matches[abs]];
             RecipeVariantDisplayGroup group = abs < matchVariantGroups.Count ? matchVariantGroups[abs] : null;
             bool canCraft = index >= 0 && index < shownCraftable.Count && shownCraftable[index];
-            Dictionary<int, int> ownedCounts = CountOwned();
-            int possibleBatches = HowMany(rec, ownedCounts, true);
-            if (possibleBatches > 0) possibleBatches = Math.Min(possibleBatches, MaxFit(rec, possibleBatches));
-            hoverTooltip?.SetRecipe(rec, matches[abs], canCraft, ownedCounts, possibleBatches);
+            // SetRecipe es barato. Los contadores del inventario y la simulación de tandas
+            // se calculan solo desde RenderPopup si el cursor permanece 115 ms sobre el tile.
+            int? displayBatchCount = group != null
+                && group.AttributeInputAvailableCountsByRecipe.ContainsKey(matches[abs])
+                ? (int?)times[abs] : null;
+            hoverTooltip?.SetRecipe(rec, matches[abs], canCraft,
+                GetAttributeAwareDisplayOutput(rec, group, matches[abs]), displayBatchCount);
             try
             {
                 // En una entrada agrupada la línea secundaria muestra qué salida exacta
@@ -3904,7 +6257,10 @@ namespace HandbookOpt
             }
 
             int pages = Math.Max(1, (matches.Count + PageSize - 1) / PageSize);
-            return matches.Count + "  ·  " + (page + 1) + "/" + pages;
+            string countText = availableResultsTruncated
+                ? matches.Count.ToString(CultureInfo.CurrentCulture) + "/" + availableTotalMatchCount.ToString(CultureInfo.CurrentCulture)
+                : matches.Count.ToString(CultureInfo.CurrentCulture);
+            return countText + "  ·  " + (page + 1) + "/" + pages;
         }
 
         /// <summary>
@@ -4040,7 +6396,7 @@ namespace HandbookOpt
             search = incoming.Trim().ToLowerInvariant();
             page = 0;
             lastSig = "";
-            if (HandbookOptMod.IndexReady) RebuildMatches();
+            if (HandbookOptMod.IndexReady) RebuildMatches(true);
         }
 
         bool OnPrev()
@@ -4048,8 +6404,9 @@ namespace HandbookOpt
             if (page > 0)
             {
                 page--;
-                lastSig = "";
-                RebuildMatches();
+                // Reutilizar el compositor, los controles y la cuadrícula; solo cambia la
+                // lista de 24 mosaicos visibles. Si el estado no es seguro, se reconstruye.
+                if (!RefreshVisiblePageInPlace()) ComposeAndOpen();
                 SavePickerPreferences();
             }
             return true;
@@ -4061,8 +6418,9 @@ namespace HandbookOpt
             if (page < pages - 1)
             {
                 page++;
-                lastSig = "";
-                RebuildMatches();
+                // Reutilizar el compositor, los controles y la cuadrícula; solo cambia la
+                // lista de 24 mosaicos visibles. Si el estado no es seguro, se reconstruye.
+                if (!RefreshVisiblePageInPlace()) ComposeAndOpen();
                 SavePickerPreferences();
             }
             return true;
@@ -4074,6 +6432,26 @@ namespace HandbookOpt
             if (abs < 0 || abs >= matches.Count) return;
             int selectedRecipeIndex = matches[abs];
             var rec = CraftCatalog.Recipes[selectedRecipeIndex];
+            RecipeVariantDisplayGroup selectedDisplayGroup = abs < matchVariantGroups.Count
+                ? matchVariantGroups[abs] : null;
+            ItemStack forcedAttributeInput = selectedDisplayGroup != null
+                && selectedDisplayGroup.AttributeInputStacksByRecipe.TryGetValue(selectedRecipeIndex, out ItemStack mappedInput)
+                ? mappedInput : null;
+            int forcedAttributeInputIndex = selectedDisplayGroup != null
+                && selectedDisplayGroup.AttributeInputIndexesByRecipe.TryGetValue(selectedRecipeIndex, out int mappedInputIndex)
+                ? mappedInputIndex : -1;
+            int forcedAttributeInputCount = selectedDisplayGroup != null
+                && selectedDisplayGroup.AttributeInputAvailableCountsByRecipe.TryGetValue(selectedRecipeIndex, out int mappedInputCount)
+                ? mappedInputCount : 0;
+            ItemStack forcedAttributeOutput = selectedDisplayGroup != null
+                && selectedDisplayGroup.AttributeOutputPreviews.TryGetValue(selectedRecipeIndex, out ItemStack mappedOutput)
+                ? mappedOutput : null;
+            if (forcedAttributeInputIndex < 0 || forcedAttributeInput == null || forcedAttributeOutput == null)
+            {
+                forcedAttributeInput = null;
+                forcedAttributeInputIndex = -1;
+                forcedAttributeOutput = null;
+            }
 
             // Class-exclusive recipes should explain the required trait before moving
             // any items into the grid. Uses the same CharacterSystem trait check as
@@ -4099,11 +6477,18 @@ namespace HandbookOpt
             // basta con CanAccumulate(), porque dos recetas distintas pueden solaparse.
             bool selectedDifferentRecipe = lastPanelRecipeIndex >= 0
                 && lastPanelRecipeIndex != selectedRecipeIndex;
+            ItemStack expectedCurrentOutput = forcedAttributeOutput ?? rec.Output;
             bool outputIndicatesOtherRecipe = lastPanelRecipeIndex < 0
                 && currentOutput != null
-                && rec.Output != null
-                && !StacksEquivalent(currentOutput, rec.Output);
-            bool mustSwitch = hasCraftContent && (selectedDifferentRecipe || outputIndicatesOtherRecipe);
+                && expectedCurrentOutput != null
+                && !StacksEquivalent(currentOutput, expectedCurrentOutput);
+            bool forcedAttributeInputConflict = forcedAttributeInput != null
+                && craft != null && forcedAttributeInputIndex >= 0
+                && forcedAttributeInputIndex < rec.Slots.Length
+                && craft[rec.Slots[forcedAttributeInputIndex]]?.Itemstack != null
+                && !IsForcedAttributeInputVariant(rec, forcedAttributeInputIndex,
+                    craft[rec.Slots[forcedAttributeInputIndex]].Itemstack, forcedAttributeOutput);
+            bool mustSwitch = hasCraftContent && (selectedDifferentRecipe || outputIndicatesOtherRecipe || forcedAttributeInputConflict);
 
             if (!mustSwitch && !CanAccumulate(rec, craft, out string accumulateReason))
             {
@@ -4137,7 +6522,9 @@ namespace HandbookOpt
 
             if (mustSwitch)
             {
-                if (!TrySwitchRecipeAndFill(rec, RequestedTandadasPerClick, fillAll, out int switchedLoaded, out string switchError))
+                if (!TrySwitchRecipeAndFill(rec, RequestedTandadasPerClick, fillAll,
+                    forcedAttributeInputIndex, forcedAttributeInput, forcedAttributeOutput,
+                    out int switchedLoaded, out string switchError))
                 {
                     capi.TriggerIngameError(this, "recipeswitch", switchError ?? HandbookOptLang.Get("error-switch-recipe"));
                 }
@@ -4156,9 +6543,13 @@ namespace HandbookOpt
             // Si la cuadrícula tiene ingredientes consumibles colocados, pero aún no
             // tiene salida válida ni todos los ingredientes para esas tandas, completar
             // primero la cuadrícula parcial. No exigir que una pila esté en MaxStackSize.
-            if (TryGetPartialGridFillTarget(rec, craft, out int stagedTarget))
+            if (TryGetPartialGridFillTarget(rec, craft, out int stagedTarget,
+                forcedAttributeInputIndex, forcedAttributeInput, forcedAttributeOutput))
             {
-                if (!Fill(rec, stagedTarget, out int completedTimes, fillToTarget: true))
+                if (!Fill(rec, stagedTarget, out int completedTimes, fillToTarget: true,
+                    forcedAttributeInputIndex: forcedAttributeInputIndex,
+                    forcedAttributeInput: forcedAttributeInput,
+                    forcedAttributeOutput: forcedAttributeOutput))
                 {
                     capi.TriggerIngameError(this, "nofill", HandbookOptLang.Get("error-load-incomplete"));
                 }
@@ -4176,22 +6567,40 @@ namespace HandbookOpt
 
             // Si la cuadrícula fue preparada manualmente y la receta no coincide,
             // la rama de arriba intenta cambiarla. Si coincide, este clic acumula.
-            var counts = CountAvailableForAdditional(rec, craft);
-            int available = HowMany(rec, counts, true);
-            if (available > 0) available = Math.Min(available, MaxFit(rec, available));
-            if (available > 0) available = Math.Min(available, MaxAdditionalFit(rec, available, craft));
-            if (available <= 0)
+            int requested;
+            if (fillAll)
             {
-                capi.TriggerIngameError(this, "nocraft", HandbookOptLang.Get("error-not-enough-additional-materials"));
-                MarkDirty();
-                return;
+                // Shift+clic conserva el cálculo de máximo, que es una operación explícita
+                // de planificación por lotes.
+                var counts = CountAvailableForAdditional(rec, craft);
+                int available = HowMany(rec, counts, true);
+                if (available > 0) available = Math.Min(available, MaxFit(rec, available));
+                if (forcedAttributeInput != null)
+                    available = Math.Min(available, CalculateAttributeVariantBatchCount(selectedRecipeIndex,
+                        forcedAttributeInputCount, forcedAttributeOutput));
+                if (available > 0) available = Math.Min(available, MaxAdditionalFit(rec, available, craft));
+                if (available <= 0)
+                {
+                    capi.TriggerIngameError(this, "nocraft", HandbookOptLang.Get("error-not-enough-additional-materials"));
+                    MarkDirty();
+                    return;
+                }
+                requested = available;
+            }
+            else
+            {
+                // Un clic solo pide una tanda. No bloquearlo con HowMany/MaxAdditionalFit:
+                // sus estimaciones conservadoras pueden subestimar algunas recetas modded,
+                // aunque Fill/TryCreateFillPlan sí pueda transferir sus ingredientes reales.
+                requested = RequestedTandadasPerClick;
             }
 
-            int requested = fillAll ? available : RequestedTandadasPerClick;
-            int n = Math.Min(requested, available);
-            if (n <= 0) return;
+            if (requested <= 0) return;
 
-            if (!Fill(rec, n, out int loaded))
+            if (!Fill(rec, requested, out int loaded,
+                forcedAttributeInputIndex: forcedAttributeInputIndex,
+                forcedAttributeInput: forcedAttributeInput,
+                forcedAttributeOutput: forcedAttributeOutput))
             {
                 capi.TriggerIngameError(this, "nofill", HandbookOptLang.Get("error-load-incomplete"));
             }
@@ -4211,6 +6620,8 @@ namespace HandbookOpt
         void SelectLoadedRecipeVariant(CompactRecipe recipe)
         {
             if (recipe?.Recipe == null) return;
+            // Let the selected grid-picker owner decide the final crafting-grid recipe.
+            if (!GridRecipePickerOwnership.IsHandbookOptOwner(capi)) return;
             // After ingredients have been transferred, set the actual native matching
             // recipe on the client and then notify the server. This is intentionally not
             // a fake output icon: CraftingGridPatch revalidates recipe.Matches before
@@ -4261,7 +6672,9 @@ namespace HandbookOpt
             return false;
         }
 
-        bool TrySwitchRecipeAndFill(CompactRecipe rec, int requestedQuantity, bool fillAll, out int loadedTimes, out string reason)
+        bool TrySwitchRecipeAndFill(CompactRecipe rec, int requestedQuantity, bool fillAll,
+            int forcedAttributeInputIndex, ItemStack forcedAttributeInput, ItemStack forcedAttributeOutput,
+            out int loadedTimes, out string reason)
         {
             loadedTimes = 0;
             reason = HandbookOptLang.Get("reason-switch-selected-recipe");
@@ -4315,19 +6728,36 @@ namespace HandbookOpt
 
                 // Contar de nuevo después de devolver los materiales anteriores:
                 // pueden servir para la receta nueva, pero no deben contarse dos veces.
-                var counts = CountAvailableForAdditional(rec, craft);
-                int available = HowMany(rec, counts, true);
-                if (available > 0) available = Math.Min(available, MaxFit(rec, available));
-                if (available > 0) available = Math.Min(available, MaxAdditionalFit(rec, available, craft));
-                if (available <= 0)
+                int target;
+                if (fillAll)
                 {
-                    reason = HandbookOptLang.Get("reason-insufficient-materials-for-new-recipe");
-                    return false;
+                    // El llenado máximo necesita una estimación explícita de las tandas.
+                    var counts = CountAvailableForAdditional(rec, craft);
+                    int available = HowMany(rec, counts, true);
+                    if (available > 0) available = Math.Min(available, MaxFit(rec, available));
+                    if (forcedAttributeInput != null)
+                        available = Math.Min(available, CalculateAttributeVariantBatchCount(
+                            CraftCatalog.Recipes.IndexOf(rec), forcedAttributeInput.StackSize, forcedAttributeOutput));
+                    if (available > 0) available = Math.Min(available, MaxAdditionalFit(rec, available, craft));
+                    if (available <= 0)
+                    {
+                        reason = HandbookOptLang.Get("reason-insufficient-materials-for-new-recipe");
+                        return false;
+                    }
+                    target = available;
+                }
+                else
+                {
+                    // Igual que en el llenado incremental de la receta ya seleccionada,
+                    // pedir una sola tanda no debe quedar bloqueado por el estimador.
+                    // Fill construye el plan con los stacks/slots realmente transferibles.
+                    target = Math.Max(1, requestedQuantity);
                 }
 
-                int requested = fillAll ? available : Math.Max(1, requestedQuantity);
-                int target = Math.Min(requested, available);
-                if (target <= 0 || !Fill(rec, target, out loadedTimes) || loadedTimes <= 0)
+                if (target <= 0 || !Fill(rec, target, out loadedTimes,
+                    forcedAttributeInputIndex: forcedAttributeInputIndex,
+                    forcedAttributeInput: forcedAttributeInput,
+                    forcedAttributeOutput: forcedAttributeOutput) || loadedTimes <= 0)
                 {
                     loadedTimes = 0;
                     reason = HandbookOptLang.Get("reason-new-recipe-load-incomplete");
@@ -4347,7 +6777,8 @@ namespace HandbookOpt
             }
         }
 
-        bool TryGetPartialGridFillTarget(CompactRecipe rec, IInventory craft, out int target)
+        bool TryGetPartialGridFillTarget(CompactRecipe rec, IInventory craft, out int target,
+            int forcedAttributeInputIndex = -1, ItemStack forcedAttributeInput = null, ItemStack forcedAttributeOutput = null)
         {
             target = 0;
             if (rec?.Ings == null || rec.Slots == null || rec.Qtys == null || craft == null
@@ -4374,6 +6805,8 @@ namespace HandbookOpt
                 int dest = rec.Slots[i];
                 ItemStack current = craft[dest]?.Itemstack;
                 if (current == null || current.StackSize <= 0 || !IngredientMatches(rec, i, current)) continue;
+                if (i == forcedAttributeInputIndex && forcedAttributeOutput != null
+                    && !IsForcedAttributeInputVariant(rec, i, current, forcedAttributeOutput)) continue;
 
                 int perBatch = Math.Max(1, rec.Qtys[i]);
                 // Redondeo hacia arriba: si una tanda requiere 2 unidades y hay 1
@@ -4394,6 +6827,8 @@ namespace HandbookOpt
                 ItemStack current = craft[dest]?.Itemstack;
                 long required = (long)Math.Max(1, rec.Qtys[i]) * stagedBatches;
                 int present = current != null && IngredientMatches(rec, i, current)
+                    && (i != forcedAttributeInputIndex || forcedAttributeOutput == null
+                        || IsForcedAttributeInputVariant(rec, i, current, forcedAttributeOutput))
                     ? Math.Max(0, current.StackSize)
                     : 0;
                 if (present < required)
@@ -4596,18 +7031,17 @@ namespace HandbookOpt
             catch { return int.MaxValue; }
         }
 
-        bool Fill(CompactRecipe rec, int times, out int loadedTimes, bool fillToTarget = false)
+        bool Fill(CompactRecipe rec, int times, out int loadedTimes, bool fillToTarget = false,
+            int forcedAttributeInputIndex = -1, ItemStack forcedAttributeInput = null, ItemStack forcedAttributeOutput = null)
         {
             loadedTimes = 0;
             var craft = GetInv("craftinggrid");
             if (craft == null || times <= 0) return false;
             if (!CanAccumulate(rec, craft, out _)) return false;
 
-            var bags = new List<IInventory>(2);
-            var back = GetInv("backpack");
-            var hot = GetInv("hotbar");
-            if (back != null) bags.Add(back);
-            if (hot != null && !ReferenceEquals(hot, back)) bags.Add(hot);
+            // Los materiales pueden salir de la mochila/hotbar y de almacenamientos
+            // compatibles que el jugador tenga abiertos. No se incluyen estaciones de proceso.
+            List<IInventory> bags = GetMaterialSourceInventories();
 
             // Se conservan las pilas que ya están en la cuadrícula. El modo normal añade
             // tandas nuevas; fillToTarget solo completa las cantidades que faltan para
@@ -4622,7 +7056,8 @@ namespace HandbookOpt
                 while (low <= high)
                 {
                     int mid = low + (high - low) / 2;
-                    if (TryCreateFillPlan(rec, mid, bags, craft, out var candidateGroups, out var candidatePlan, fillToTarget))
+                    if (TryCreateFillPlan(rec, mid, bags, craft, out var candidateGroups, out var candidatePlan, fillToTarget,
+                        forcedAttributeInputIndex, forcedAttributeInput, forcedAttributeOutput))
                     {
                         chosenTimes = mid;
                         groups = candidateGroups;
@@ -4641,7 +7076,8 @@ namespace HandbookOpt
                 {
                     int dest = rec.Slots[i];
                     ItemSlot destination = craft[dest];
-                    int needed = AdditionalNeed(rec, i, chosenTimes, destination, fillToTarget);
+                    int needed = AdditionalNeed(rec, i, chosenTimes, destination, fillToTarget,
+                        forcedAttributeInputIndex, forcedAttributeInput, forcedAttributeOutput);
                     if (needed <= 0) continue;
                     int groupIndex = sourceGroups[i];
                     if (groupIndex < 0 || groupIndex >= groups.Count)
@@ -4665,12 +7101,16 @@ namespace HandbookOpt
             }
         }
 
-        int AdditionalNeed(CompactRecipe rec, int ingredientIndex, int times, ItemSlot destination, bool fillToTarget = false)
+        int AdditionalNeed(CompactRecipe rec, int ingredientIndex, int times, ItemSlot destination, bool fillToTarget = false,
+            int forcedAttributeInputIndex = -1, ItemStack forcedAttributeInput = null, ItemStack forcedAttributeOutput = null)
         {
             if (rec == null || ingredientIndex < 0 || ingredientIndex >= rec.Qtys.Length) return int.MaxValue;
             int perBatch = Math.Max(1, rec.Qtys[ingredientIndex]);
             ItemStack current = destination?.Itemstack;
-            int present = current != null && IngredientMatches(rec, ingredientIndex, current) ? Math.Max(0, current.StackSize) : 0;
+            bool currentMatchesForced = ingredientIndex != forcedAttributeInputIndex || forcedAttributeOutput == null
+                || (current != null && IsForcedAttributeInputVariant(rec, ingredientIndex, current, forcedAttributeOutput));
+            int present = current != null && IngredientMatches(rec, ingredientIndex, current) && currentMatchesForced
+                ? Math.Max(0, current.StackSize) : 0;
             if (IngredientConsumes(rec, ingredientIndex))
             {
                 long total = (long)perBatch * times;
@@ -4690,7 +7130,10 @@ namespace HandbookOpt
             IInventory craft,
             out List<SourceGroup> groups,
             out int[] chosenGroupByIngredient,
-            bool fillToTarget)
+            bool fillToTarget,
+            int forcedAttributeInputIndex = -1,
+            ItemStack forcedAttributeInput = null,
+            ItemStack forcedAttributeOutput = null)
         {
             groups = CollectSourceGroups(bags);
             List<SourceGroup> sourceGroupsForSort = groups;
@@ -4708,8 +7151,11 @@ namespace HandbookOpt
                 if (dest < 0 || dest >= craft.Count - 1) return false;
                 ItemStack current = craft[dest]?.Itemstack;
                 if (current != null && !IngredientMatches(rec, i, current)) return false;
+                if (current != null && i == forcedAttributeInputIndex && forcedAttributeOutput != null
+                    && !IsForcedAttributeInputVariant(rec, i, current, forcedAttributeOutput)) return false;
 
-                int need = AdditionalNeed(rec, i, times, craft[dest], fillToTarget);
+                int need = AdditionalNeed(rec, i, times, craft[dest], fillToTarget,
+                    forcedAttributeInputIndex, forcedAttributeInput, forcedAttributeOutput);
                 if (need < 0 || need == int.MaxValue) return false;
                 needs[i] = need;
                 candidates[i] = new List<int>();
@@ -4731,6 +7177,8 @@ namespace HandbookOpt
                     else if (group.MaxStackSize < need) continue;
 
                     if (!IngredientMatches(rec, i, group.Representative)) continue;
+                    if (i == forcedAttributeInputIndex && forcedAttributeOutput != null
+                        && !IsForcedAttributeInputVariant(rec, i, group.Representative, forcedAttributeOutput)) continue;
                     candidates[i].Add(g);
                 }
                 if (candidates[i].Count == 0) return false;
@@ -4797,8 +7245,9 @@ namespace HandbookOpt
                 if (bag == null) continue;
                 for (int s = 0; s < bag.Count; s++)
                 {
-                    ItemStack stack = bag[s]?.Itemstack;
-                    if (stack?.Collectible == null || stack.StackSize <= 0) continue;
+                    ItemSlot sourceSlot = bag[s];
+                    ItemStack stack = sourceSlot?.Itemstack;
+                    if (stack?.Collectible == null || stack.StackSize <= 0 || !CanTakeFromSourceSlot(sourceSlot)) continue;
 
                     int groupIndex = -1;
                     for (int g = 0; g < groups.Count; g++)
@@ -4850,19 +7299,38 @@ namespace HandbookOpt
                 ItemStack right = b.Clone();
                 left.StackSize = 1;
                 right.StackSize = 1;
-                return left.Equals(capi.World, right);
+                return left.Equals(capi.World, right, GlobalConstants.IgnoredStackAttributes);
             }
             catch
             {
-                // Fallback por tipo e ID si una implementación de un mod no admite Equals.
-                return a.Collectible.Id == b.Collectible.Id
-                    && (a.Collectible is Block) == (b.Collectible is Block);
+                // Never collapse same-ID stacks solely by collectible ID: wooden crates and
+                // other stateful stacks may differ only in copied attributes. If Equals is
+                // unavailable, compare the full serialized ItemStack identity.
+                return StacksHaveSameIdentityIgnoringQuantity(a, b);
             }
         }
 
+        static bool StacksHaveSameIdentityIgnoringQuantity(ItemStack a, ItemStack b)
+        {
+            if (a?.Collectible == null || b?.Collectible == null
+                || a.Collectible.Id != b.Collectible.Id
+                || (a.Collectible is Block) != (b.Collectible is Block)) return false;
+            try
+            {
+                ItemStack left = a.Clone();
+                ItemStack right = b.Clone();
+                left.StackSize = 1;
+                right.StackSize = 1;
+                return TryBuildStableItemStackIdentity(left, out string leftIdentity)
+                    && TryBuildStableItemStackIdentity(right, out string rightIdentity)
+                    && string.Equals(leftIdentity, rightIdentity, StringComparison.Ordinal);
+            }
+            catch { return false; }
+        }
+
         /// <summary>
-        /// Mueve objetos entre ranuras del inventario del jugador usando la API de
-        /// transferencia del cliente. TryTransferTo devuelve el paquete de inventario;
+        /// Mueve objetos entre ranuras de inventarios del jugador o almacenamientos
+        /// abiertos usando la API de transferencia del cliente. TryTransferTo devuelve el paquete;
         /// enviarlo es imprescindible para que el servidor reciba el mismo movimiento.
         /// No reemplazar por ItemSlot.TryPutInto ni por MarkDirty.
         /// </summary>
@@ -4931,7 +7399,7 @@ namespace HandbookOpt
                 {
                     var src = bag[s];
                     var stack = src?.Itemstack;
-                    if (stack == null || stack.StackSize <= 0) continue;
+                    if (stack == null || stack.StackSize <= 0 || !CanTakeFromSourceSlot(src)) continue;
                     if (!StacksEquivalent(stack, prototype)) continue;
                     int moved = TryTransferSynced(src, dest, Math.Min(left, stack.StackSize));
                     left -= moved;
@@ -4998,6 +7466,11 @@ namespace HandbookOpt
                 watchListener = 0;
             }
             DisposeShown();
+            InvalidateModFilterRecipeIndexCache();
+            visibleCraftabilityCache.Clear();
+            composedModFilterValues = null;
+            composedModFilterNames = null;
+            composedSelectedModFilter = null;
             try { hoverTooltip?.Dispose(); } catch { }
             hoverTooltip = null;
             try { unavailableRecipeTexture?.Dispose(); } catch { }
